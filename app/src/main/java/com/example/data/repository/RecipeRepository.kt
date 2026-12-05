@@ -13,8 +13,10 @@ import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.RecipeWithIngredients
 import com.example.data.local.ShoppingItemEntity
 import com.example.data.media.MediaAttachment
+import com.example.data.media.MediaKind
 import com.example.data.media.VideoMediaProcessor
 import com.example.data.network.ExtractedRecipeResult
+import com.example.data.network.GeminiFileUploader
 import com.example.data.network.GeminiRecipeExtractor
 import com.example.data.network.LinkMetadataFetcher
 import com.example.data.network.TelegramPostInput
@@ -24,6 +26,9 @@ import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
 import com.example.domain.RecipePantryMatch
 import com.example.domain.StockMatchLevel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlin.math.max
@@ -45,6 +50,7 @@ class RecipeRepository(private val context: Context) {
     val settingsStore = SettingsStore(context)
     val linkFetcher = LinkMetadataFetcher()
     val mediaProcessor = VideoMediaProcessor(context)
+    private val fileUploader = GeminiFileUploader(context)
     val geminiExtractor = GeminiRecipeExtractor()
     val telegramParser = TelegramExportParser(context)
     val backupManager = BackupManager(context, db)
@@ -88,22 +94,31 @@ class RecipeRepository(private val context: Context) {
     suspend fun extractAndSaveSingleRecipe(
         inputTextOrUrl: String,
         mediaUris: List<Uri> = emptyList(),
-        sourcePostId: String = ""
+        sourcePostId: String = "",
+        onProgress: (String) -> Unit = {}
     ): Long {
         val settings = settingsStore.getSnapshot()
+        require(settings.geminiApiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
         val url = linkFetcher.extractFirstUrl(inputTextOrUrl)
         val linkCtx = if (url != null) linkFetcher.fetchContext(url) else null
 
         val attachments = mutableListOf<MediaAttachment>()
         for (uri in mediaUris.take(4)) {
-            // Only one whole video per request to stay within the inline size limit.
-            val allowInline = attachments.none { it.mimeType.startsWith("video/") }
-            attachments.addAll(mediaProcessor.processUri(uri, allowInlineVideo = allowInline))
+            attachments.addAll(prepareMedia(uri, settings.geminiApiKey.trim(), attachments, onProgress))
         }
         if (attachments.isEmpty() && linkCtx?.thumbnailAttachment != null) {
             attachments.add(linkCtx.thumbnailAttachment)
         }
 
+        onProgress(
+            if (attachments.any { it.hasSound }) {
+                "جاري الاستماع إلى الصوت وقراءة النصوص واستخراج الوصفة…"
+            } else {
+                "جاري قراءة المحتوى واستخراج الوصفة…"
+            }
+        )
         val extracted = geminiExtractor.extractSingleRecipe(
             apiKey = settings.geminiApiKey,
             model = settings.geminiModel,
@@ -115,6 +130,46 @@ class RecipeRepository(private val context: Context) {
 
         rememberWorkingModel(settings.geminiModel)
         return saveExtractedRecipe(extracted)
+    }
+
+    /**
+     * Videos and audio are sent with their sound track: inline when small, otherwise through
+     * the Gemini File API. Keyframes (no sound) are only used if the upload fails.
+     */
+    private suspend fun prepareMedia(
+        uri: Uri,
+        apiKey: String,
+        alreadyAttached: List<MediaAttachment>,
+        onProgress: (String) -> Unit
+    ): List<MediaAttachment> = withContext(Dispatchers.IO) {
+        val info = mediaProcessor.describe(uri)
+        if (info.kind != MediaKind.VIDEO && info.kind != MediaKind.AUDIO) {
+            return@withContext mediaProcessor.processUri(uri)
+        }
+        val noInlineSoundYet = alreadyAttached.none { it.hasSound && it.fileUri == null }
+        if (noInlineSoundYet) {
+            mediaProcessor.encodeInlineIfSmall(uri, info)?.let { return@withContext listOf(it) }
+        }
+        onProgress(
+            if (info.kind == MediaKind.AUDIO) "جاري رفع المقطع الصوتي إلى Gemini…"
+            else "جاري رفع الفيديو إلى Gemini للاستماع إلى الصوت…"
+        )
+        try {
+            val uploaded = fileUploader.upload(apiKey, uri, info.mimeType, info.sizeBytes)
+            listOf(
+                MediaAttachment(
+                    mimeType = uploaded.mimeType,
+                    fileUri = uploaded.uri,
+                    label = if (info.kind == MediaKind.AUDIO) "المقطع الصوتي كاملاً" else "الفيديو كاملاً"
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (info.kind == MediaKind.AUDIO) throw e
+            // Without the upload the model can still read on-screen text from frames.
+            mediaProcessor.extractVideoKeyframes(uri).ifEmpty { throw e }
+        }
     }
 
     /** If the saved model failed and a fallback answered, make the fallback the new default. */

@@ -4,9 +4,9 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
 }
 
-// CI passes -PappVersionCode / -PappVersionName; local builds fall back to 101 / 1.1.0.
-val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 101
-val appVersionName = (findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.1.0"
+// CI passes -PappVersionCode / -PappVersionName; local builds fall back to 201 / 1.2.0.
+val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 201
+val appVersionName = (findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.2.0"
 
 // Repository whose public GitHub Releases are used for in-app updates.
 val updateRepoOwner = (findProperty("updateRepoOwner") as String?) ?: "Gzesl"

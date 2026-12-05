@@ -312,13 +312,13 @@ fun AddRecipeBottomSheet(
                 }
 
                 OutlinedButton(
-                    onClick = { videoPicker.launch(arrayOf("video/*")) },
+                    onClick = { videoPicker.launch(arrayOf("video/*", "audio/*")) },
                     enabled = !isLoading,
                     modifier = Modifier.testTag("pick_recipe_video_button")
                 ) {
                     Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("اختيار فيديو (قراءة الشاشة)")
+                    Text("اختيار فيديو (الصوت + الشاشة)")
                 }
             }
 
