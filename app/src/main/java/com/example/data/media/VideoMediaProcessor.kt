@@ -20,26 +20,48 @@ data class MediaAttachment(
 
 class VideoMediaProcessor(private val context: Context) {
 
-    suspend fun processUri(uri: Uri): List<MediaAttachment> = withContext(Dispatchers.IO) {
+    /**
+     * Converts a shared/picked file into attachments for the model. Short videos are sent
+     * whole when [allowInlineVideo] is set so speech and every on-screen caption can be read;
+     * longer videos fall back to evenly spaced keyframes.
+     */
+    suspend fun processUri(uri: Uri, allowInlineVideo: Boolean = false): List<MediaAttachment> = withContext(Dispatchers.IO) {
         val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
         val pathHint = uri.toString().lowercase()
         return@withContext when {
             mime.startsWith("video/") || pathHint.endsWith(".mp4") || pathHint.endsWith(".mov") ||
                 pathHint.endsWith(".mkv") || pathHint.endsWith(".webm") -> {
-                extractVideoKeyframes(uri)
+                val inline = if (allowInlineVideo) encodeWholeVideo(uri, mime) else null
+                inline?.let { listOf(it) } ?: extractVideoKeyframes(uri)
             }
             mime.startsWith("image/") || pathHint.endsWith(".jpg") || pathHint.endsWith(".jpeg") ||
                 pathHint.endsWith(".png") || pathHint.endsWith(".webp") -> {
                 listOfNotNull(encodeImageUri(uri))
             }
             else -> {
-                // Attempt image first, then video keyframes
+                // Unknown type: try as an image first, then as a video.
                 encodeImageUri(uri)?.let { listOf(it) } ?: extractVideoKeyframes(uri)
             }
         }
     }
 
-    suspend fun extractVideoKeyframes(uri: Uri, maxFrames: Int = 5): List<MediaAttachment> =
+    private fun encodeWholeVideo(uri: Uri, mime: String): MediaAttachment? = try {
+        val size = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        if (size in 1..MAX_INLINE_VIDEO_BYTES) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            bytes?.let {
+                MediaAttachment(
+                    mimeType = mime.takeIf { m -> m.startsWith("video/") } ?: "video/mp4",
+                    base64Data = Base64.encodeToString(it, Base64.NO_WRAP),
+                    label = "الفيديو كاملاً"
+                )
+            }
+        } else null
+    } catch (_: Exception) {
+        null
+    }
+
+    suspend fun extractVideoKeyframes(uri: Uri, maxFrames: Int = 8): List<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val attachments = mutableListOf<MediaAttachment>()
             val retriever = MediaMetadataRetriever()
@@ -50,8 +72,10 @@ class VideoMediaProcessor(private val context: Context) {
                     ?.toLongOrNull() ?: 0L
 
                 val timestampsUs = if (durationMs > 1000L) {
-                    val fractions = listOf(0.08, 0.28, 0.50, 0.72, 0.90).take(maxFrames)
-                    fractions.map { (durationMs * it * 1000.0).toLong() }
+                    (0 until maxFrames).map { i ->
+                        val fraction = 0.05 + 0.9 * i / (maxFrames - 1).coerceAtLeast(1)
+                        (durationMs * fraction * 1000.0).toLong()
+                    }
                 } else {
                     listOf(0L)
                 }
@@ -77,7 +101,7 @@ class VideoMediaProcessor(private val context: Context) {
                     }
                 }
             } catch (_: Exception) {
-                // Return whatever frames were captured
+                // Keep whatever frames were captured before the failure.
             } finally {
                 try {
                     retriever.release()
@@ -152,5 +176,10 @@ class VideoMediaProcessor(private val context: Context) {
         val out = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, min(95, quality), out)
         return out.toByteArray()
+    }
+
+    companion object {
+        /** Inline request data is limited to ~20 MB after base64 encoding. */
+        private const val MAX_INLINE_VIDEO_BYTES = 8L * 1024 * 1024
     }
 }
