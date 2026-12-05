@@ -27,6 +27,9 @@ class WasfatiApp : Application() {
             runCatching {
                 UpdateCheckWorker.schedulePeriodicChecks(this@WasfatiApp, settings.periodicUpdateEnabled)
             }
+            // Starter "وصفات مقترحة" and photos for recipes that have none yet.
+            runCatching { repository.ensureBuiltInSuggestions() }
+            runCatching { repository.fillMissingDishPhotos() }
         }
     }
 }

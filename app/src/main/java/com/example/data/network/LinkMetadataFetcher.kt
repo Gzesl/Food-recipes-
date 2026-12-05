@@ -17,7 +17,9 @@ data class FetchedLinkContext(
     val title: String = "",
     val description: String = "",
     val captionsText: String = "",
-    val thumbnailAttachment: com.example.data.media.MediaAttachment? = null
+    val thumbnailAttachment: com.example.data.media.MediaAttachment? = null,
+    /** Cover image of the video/post, used as the dish photo. */
+    val thumbnailUrl: String = ""
 ) {
     fun toPromptSummary(): String = buildString {
         if (url.isNotBlank()) appendLine("الرابط: $url")
@@ -136,7 +138,8 @@ class LinkMetadataFetcher(
                 title = title.take(300),
                 description = description.take(4000),
                 captionsText = captionsText.take(4000),
-                thumbnailAttachment = thumbAttachment
+                thumbnailAttachment = thumbAttachment,
+                thumbnailUrl = thumbnailUrl.takeIf { it.startsWith("http") }.orEmpty()
             )
         }
 

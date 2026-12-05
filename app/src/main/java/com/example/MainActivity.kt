@@ -21,10 +21,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Kitchen
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SoupKitchen
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.outlined.Kitchen
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SoupKitchen
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -60,6 +62,7 @@ import com.example.ui.ExtractionUiState
 import com.example.ui.MainViewModel
 import com.example.ui.PendingSharePayload
 import com.example.ui.components.AddRecipeBottomSheet
+import com.example.ui.screens.CookNowScreen
 import com.example.ui.screens.PantryScreen
 import com.example.ui.screens.RecipeDetailScreen
 import com.example.ui.screens.RecipesScreen
@@ -72,6 +75,7 @@ object Routes {
     const val SHOPPING = "shopping"
     const val PANTRY = "pantry"
     const val SETTINGS = "settings"
+    const val COOK_NOW = "cook_now"
     const val RECIPE_DETAIL = "recipe_detail/{recipeId}"
     fun recipeDetail(id: Long) = "recipe_detail/$id"
 }
@@ -174,6 +178,14 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val apiTestState by viewModel.apiTestState.collectAsStateWithLifecycle()
     val pendingShare by viewModel.pendingShare.collectAsStateWithLifecycle()
     val openUpdateRequest by viewModel.openUpdateRequests.collectAsStateWithLifecycle()
+    val recipeSection by viewModel.recipeSection.collectAsStateWithLifecycle()
+    val sectionCounts by viewModel.sectionCounts.collectAsStateWithLifecycle()
+    val savedSuggestionKeys by viewModel.savedSuggestionKeys.collectAsStateWithLifecycle()
+    val suggestionState by viewModel.suggestionState.collectAsStateWithLifecycle()
+    val cookNowSelection by viewModel.cookNowSelection.collectAsStateWithLifecycle()
+    val cookNowPantryIds by viewModel.pantryChoiceIds.collectAsStateWithLifecycle()
+    val cookNowAssumeStaples by viewModel.cookNowAssumeStaples.collectAsStateWithLifecycle()
+    val cookNowResult by viewModel.cookNowResult.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -239,7 +251,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     }
     val currentRoute = navBackStackEntry?.destination?.route
     val showBottomBar = currentRoute in setOf(
-        Routes.RECIPES, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
+        Routes.RECIPES, Routes.COOK_NOW, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
     )
 
     val tabs = listOf(
@@ -249,6 +261,13 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             selectedIcon = Icons.Filled.MenuBook,
             unselectedIcon = Icons.Outlined.MenuBook,
             testTag = "nav_tab_recipes"
+        ),
+        NavTabItem(
+            route = Routes.COOK_NOW,
+            label = "وش أطبخ؟",
+            selectedIcon = Icons.Filled.SoupKitchen,
+            unselectedIcon = Icons.Outlined.SoupKitchen,
+            testTag = "nav_tab_cook_now"
         ),
         NavTabItem(
             route = Routes.SHOPPING,
@@ -349,6 +368,39 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                                 launchSingleTop = true
                                 restoreState = true
                             }
+                        },
+                        section = recipeSection,
+                        sectionCounts = sectionCounts,
+                        onSectionSelected = viewModel::onSectionSelected,
+                        savedSuggestionKey = viewModel::savedCopyKey,
+                        savedSuggestionKeys = savedSuggestionKeys,
+                        onSaveSuggestion = { id -> viewModel.saveSuggestionToMyRecipes(id) },
+                        suggestionState = suggestionState,
+                        onGenerateSuggestions = viewModel::generateSuggestions,
+                        onOpenCookNow = {
+                            navController.navigate(Routes.COOK_NOW) {
+                                popUpTo(Routes.RECIPES) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                    )
+                }
+
+                composable(Routes.COOK_NOW) {
+                    CookNowScreen(
+                        selectedIds = cookNowSelection,
+                        pantryIds = cookNowPantryIds,
+                        assumeStaples = cookNowAssumeStaples,
+                        result = cookNowResult,
+                        suggestionState = suggestionState,
+                        onToggleChoice = viewModel::toggleCookNowChoice,
+                        onClearSelection = viewModel::clearCookNowSelection,
+                        onAssumeStaplesChange = viewModel::setCookNowAssumeStaples,
+                        onRecipeClick = { id -> navController.navigate(Routes.recipeDetail(id)) },
+                        onAddMissingToShopping = viewModel::addCookNowMissingToShopping,
+                        onSuggestRecipes = {
+                            viewModel.generateSuggestions()
                         }
                     )
                 }
@@ -414,7 +466,17 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
                         onUpdateIngredient = viewModel::updateIngredientQuantity,
                         onMarkAsCooked = viewModel::markRecipeAsCooked,
-                        onDeleteRecipe = viewModel::deleteRecipe
+                        onDeleteRecipe = viewModel::deleteRecipe,
+                        isSavedToMine = detail?.data?.recipe?.let { viewModel.savedCopyKey(it) in savedSuggestionKeys } == true,
+                        onSaveSuggestion = { id ->
+                            viewModel.saveSuggestionToMyRecipes(id) { newId ->
+                                navController.navigate(Routes.recipeDetail(newId)) {
+                                    popUpTo(Routes.RECIPE_DETAIL) { inclusive = true }
+                                }
+                            }
+                        },
+                        onPickPhoto = viewModel::setRecipePhoto,
+                        onRemovePhoto = viewModel::removeRecipePhoto
                     )
                 }
             }

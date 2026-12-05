@@ -288,6 +288,64 @@ $enrichedPostsText
         private set
 
     /**
+     * Suggests new Halal recipes that use what the user has. These are the app's own suggestions
+     * (not extracted from a source), so they are stored apart from the user's recipes.
+     */
+    suspend fun suggestRecipes(
+        apiKey: String,
+        model: String,
+        availableIngredients: List<String>,
+        avoidTitles: List<String>,
+        count: Int = 4
+    ): List<ExtractedRecipeResult> = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        val have = availableIngredients.distinct().take(60).joinToString("، ")
+        val avoid = avoidTitles.distinct().take(40).joinToString("، ")
+        val prompt = """
+اقترح $count وصفات طبخ منزلية حلال ومختلفة عن بعضها، تعتمد أساساً على هذه المكونات المتوفرة عندي:
+$have
+
+القواعد:
+- استخدم المكونات المتوفرة قدر الإمكان، ويُسمح بمكونات أساسية بسيطة (ملح، فلفل، زيت، ماء، بهارات شائعة) وبمكون أو مكونين إضافيين فقط عند الحاجة.
+- كل الوصفات حلال تماماً: بلا خنزير أو مشتقاته، وبلا كحول (لا نبيذ ولا بيرة ولا ميرين ولا ساكي)، وبلا جيلاتين غير معروف المصدر. اترك `halalSubstitutions` فارغة و`halalNote` فارغاً.
+- رتّبها من الأسهل إلى الأصعب، وقدّر `difficultyScore` والأوقات بواقعية.
+- اكتب كل شيء بالعربية بمقادير واضحة وخطوات مرقمة قصيرة.
+- ضع في `dishNameEn` الاسم الإنجليزي المعروف للطبق كما يُكتب عنوان مقالته في ويكيبيديا إن وُجد.
+- اترك `spokenTranscript` و`onScreenText` فارغين، وضع `sourcePlatform` = "مقترحة من التطبيق".
+${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات المقترحة سابقاً: $avoid" else ""}
+        """.trimIndent()
+
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("responseSchema", suggestionsSchema())
+                put("maxOutputTokens", 16384)
+            })
+        }
+        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val items = root.optJSONArray("items") ?: JSONArray()
+        (0 until items.length()).mapNotNull { i ->
+            val item = items.optJSONObject(i) ?: return@mapNotNull null
+            if (item.optString("titleAr").isBlank()) return@mapNotNull null
+            runCatching {
+                parseRecipeJson(
+                    json = item,
+                    defaultPlatform = "مقترحة من التطبيق",
+                    sourceUrl = "",
+                    sourcePostId = "",
+                    sourceText = ""
+                )
+            }.getOrNull()?.let { it.copy(recipe = it.recipe.copy(isSuggested = true)) }
+        }
+    }
+
+    /**
      * Tries [primaryModel] first, then the known fallbacks, and finally any Flash model the
      * API key can still use (from ListModels) when the others are retired or unavailable.
      */
@@ -553,7 +611,8 @@ $enrichedPostsText
             halalSubstitutionSummaryAr = halalSummary,
             stepsJson = stepsJsonArray.toString(),
             substitutionsJson = subsJsonArray.toString(),
-            extractedVisualText = extractedVisualText
+            extractedVisualText = extractedVisualText,
+            dishNameEn = json.optString("dishNameEn").trim().take(80)
         )
 
         return ExtractedRecipeResult(recipe = recipe, ingredients = ingredients)
@@ -597,6 +656,9 @@ $enrichedPostsText
 - إذا لم يحتوِ المصدر على أي مكون غير حلال فاترك `halalSubstitutions` فارغة واترك `halalNote` فارغاً لكل المكونات.
 - لا تفترض وجود بيرة أو نبيذ أو خنزير لأن الطبق يُحضَّر بها عادةً في مطبخ ما. لا تُضف بدائل ولا ملاحظات حلال لمواد غير موجودة أصلاً في المصدر.
 
+اسم الطبق:
+- `dishNameEn`: الاسم الإنجليزي المعروف للطبق كما يُكتب عنوان مقالته في ويكيبيديا (مثل Kabsa أو Shakshouka أو Chicken curry). اتركه فارغاً إن لم يكن طبقاً معروفاً.
+
 التقييم والوحدات:
 - `difficultyScore` من 1 إلى 10 (1-2 سهل جداً، 3-4 سهل، 5-7 متوسط، 8-10 صعب).
 - استخدم الوحدات: جم، كجم، مل، لتر، كوب، ملعقة كبيرة، ملعقة صغيرة، حبة، فص، رشة، علبة، حزمة.
@@ -620,6 +682,7 @@ $enrichedPostsText
 
     private fun recipePropertiesMap(): Map<String, JSONObject> = mapOf(
         "titleAr" to JSONObject().put("type", "STRING"),
+        "dishNameEn" to JSONObject().put("type", "STRING"),
         "summaryAr" to JSONObject().put("type", "STRING"),
         "sourceLanguage" to JSONObject().put("type", "STRING"),
         "sourcePlatform" to JSONObject().put("type", "STRING"),
@@ -674,6 +737,26 @@ $enrichedPostsText
         }
     }
 
+    private fun suggestionsSchema(): JSONObject {
+        val itemProps = JSONObject()
+        recipePropertiesMap().forEach { (k, v) -> itemProps.put(k, v) }
+        return JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("items", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", itemProps)
+                        put("required", JSONArray(listOf("titleAr", "difficultyScore", "prepTimeMinutes", "cookTimeMinutes", "ingredients", "steps")))
+                        put("propertyOrdering", JSONArray(RECIPE_PROPERTY_ORDER))
+                    })
+                })
+            })
+            put("required", JSONArray(listOf("items")))
+        }
+    }
+
     private fun batchRecipesSchema(): JSONObject {
         val itemProps = JSONObject().apply {
             put("postId", JSONObject().put("type", "STRING"))
@@ -709,7 +792,7 @@ class GeminiApiException(
 }
 
 private val RECIPE_PROPERTY_ORDER = listOf(
-    "spokenTranscript", "onScreenText", "sourceLanguage", "sourcePlatform", "titleAr", "summaryAr",
+    "spokenTranscript", "onScreenText", "sourceLanguage", "sourcePlatform", "titleAr", "dishNameEn", "summaryAr",
     "ingredients", "steps", "halalSubstitutions", "hasEstimatedQuantities", "difficultyScore",
     "prepTimeMinutes", "cookTimeMinutes", "servings"
 )

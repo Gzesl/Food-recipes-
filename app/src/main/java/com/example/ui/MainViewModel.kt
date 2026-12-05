@@ -17,8 +17,14 @@ import com.example.data.updater.GitHubUpdater
 import com.example.data.updater.ReleaseInfo
 import com.example.data.updater.UpdateCheckResult
 import com.example.data.updater.UpdateCheckWorker
+import com.example.data.local.PantryStatus
+import com.example.domain.CookNowMatch
+import com.example.domain.CookNowMatcher
+import com.example.domain.CookNowResult
+import com.example.domain.IngredientCatalog
 import com.example.domain.RecipePantryMatch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -28,6 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -47,6 +55,18 @@ enum class RecipeSortMode(val labelAr: String) {
     FASTEST_FIRST("الأسرع أولاً"),
     MOST_AVAILABLE("الأكثر توفراً"),
     NEWEST_FIRST("الأحدث")
+}
+
+/** "وصفاتي" holds the user's own recipes; "وصفات مقترحة" holds the app's suggestions. */
+enum class RecipeSection(val labelAr: String) {
+    MINE("وصفاتي"),
+    SUGGESTED("وصفات مقترحة")
+}
+
+sealed interface SuggestionUiState {
+    data object Idle : SuggestionUiState
+    data object Generating : SuggestionUiState
+    data class Error(val message: String) : SuggestionUiState
 }
 
 sealed interface ExtractionUiState {
@@ -118,6 +138,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _sortMode = MutableStateFlow(RecipeSortMode.EASIEST_FIRST)
     val sortMode: StateFlow<RecipeSortMode> = _sortMode.asStateFlow()
 
+    private val _recipeSection = MutableStateFlow(RecipeSection.MINE)
+    val recipeSection: StateFlow<RecipeSection> = _recipeSection.asStateFlow()
+
+    private val _suggestionState = MutableStateFlow<SuggestionUiState>(SuggestionUiState.Idle)
+    val suggestionState: StateFlow<SuggestionUiState> = _suggestionState.asStateFlow()
+
     private val _extractionState = MutableStateFlow<ExtractionUiState>(ExtractionUiState.Idle)
     val extractionState: StateFlow<ExtractionUiState> = _extractionState.asStateFlow()
 
@@ -143,14 +169,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.observeRecipesWithPantryMatch()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /** Recipe counts per section, for the tab labels. */
+    val sectionCounts: StateFlow<Map<RecipeSection, Int>> = allRecipes
+        .map { list ->
+            mapOf(
+                RecipeSection.MINE to list.count { !it.data.recipe.isSuggested },
+                RecipeSection.SUGGESTED to list.count { it.data.recipe.isSuggested }
+            )
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** Suggestions that already have a copy in "وصفاتي" (by their copy key). */
+    val savedSuggestionKeys: StateFlow<Set<String>> = allRecipes
+        .map { list ->
+            list.filter { !it.data.recipe.isSuggested }
+                .map { it.data.recipe.sourcePostId }
+                .filter { it.startsWith("saved-from:") }
+                .toSet()
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    fun savedCopyKey(recipe: com.example.data.local.RecipeEntity): String = repository.savedCopyKey(recipe)
+
     val filteredRecipes: StateFlow<List<RecipeDisplayModel>> = combine(
         allRecipes,
         _searchQuery,
         _selectedFilter,
-        _sortMode
-    ) { list, query, filter, sort ->
+        _sortMode,
+        _recipeSection
+    ) { list, query, filter, sort, section ->
         val q = query.trim().lowercase()
         val filtered = list.filter { item ->
+            if (item.data.recipe.isSuggested != (section == RecipeSection.SUGGESTED)) return@filter false
             val r = item.data.recipe
             val matchesQuery = q.isBlank() ||
                 r.titleAr.lowercase().contains(q) ||
@@ -218,6 +268,121 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSortModeSelected(mode: RecipeSortMode) {
         _sortMode.value = mode
+    }
+
+    fun onSectionSelected(section: RecipeSection) {
+        _recipeSection.value = section
+    }
+
+    // ---- Suggested recipes ----
+
+    fun saveSuggestionToMyRecipes(suggestionId: Long, onSaved: (Long) -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                val id = repository.saveSuggestionToMyRecipes(suggestionId)
+                _snackbarEvents.tryEmit("تم حفظ الوصفة في (وصفاتي) ✓")
+                onSaved(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر حفظ الوصفة.")
+            }
+        }
+    }
+
+    /** Asks Gemini for new suggestions based on the picked ingredients and pantry stock. */
+    fun generateSuggestions() {
+        if (_suggestionState.value is SuggestionUiState.Generating) return
+        viewModelScope.launch {
+            _suggestionState.value = SuggestionUiState.Generating
+            try {
+                val names = availableIngredientNames()
+                val added = repository.generateSuggestions(names)
+                _suggestionState.value = SuggestionUiState.Idle
+                _recipeSection.value = RecipeSection.SUGGESTED
+                _snackbarEvents.tryEmit(
+                    if (added > 0) "أضيفت $added وصفات إلى (وصفات مقترحة)" else "لم تُضف وصفات جديدة، جرّب مكونات أخرى."
+                )
+            } catch (e: CancellationException) {
+                _suggestionState.value = SuggestionUiState.Idle
+                throw e
+            } catch (e: Exception) {
+                _suggestionState.value = SuggestionUiState.Error(e.localizedMessage ?: "تعذر اقتراح وصفات.")
+            }
+        }
+    }
+
+    fun clearSuggestionError() {
+        _suggestionState.value = SuggestionUiState.Idle
+    }
+
+    private fun availableIngredientNames(): List<String> {
+        val picked = cookNowSelection.value.mapNotNull { IngredientCatalog.BY_ID[it]?.nameAr }
+        val stock = pantryItems.value.filter { it.status != PantryStatus.OUT }.map { it.nameAr }
+        return (picked + stock).distinct()
+    }
+
+    // ---- Dish photos ----
+
+    fun setRecipePhoto(recipeId: Long, uri: Uri) {
+        viewModelScope.launch {
+            val ok = repository.setRecipePhoto(recipeId, uri)
+            _snackbarEvents.tryEmit(if (ok) "تم تحديث صورة الطبق" else "تعذر قراءة الصورة المختارة.")
+        }
+    }
+
+    fun removeRecipePhoto(recipeId: Long) {
+        viewModelScope.launch { repository.removeRecipePhoto(recipeId) }
+    }
+
+    // ---- "وش أقدر أطبخ؟" ----
+
+    val cookNowSelection: StateFlow<Set<String>> = repository.settingsStore.cookNowSelection
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    val cookNowAssumeStaples: StateFlow<Boolean> = repository.settingsStore.cookNowAssumeStaples
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    /** Catalog items that are ticked because they are in the pantry. */
+    val pantryChoiceIds: StateFlow<Set<String>> by lazy {
+        pantryItems
+            .map { items ->
+                items.filter { it.status != PantryStatus.OUT && it.quantity > 0.001 }
+                    .flatMap { IngredientCatalog.choicesForPantryItem(it) }
+                    .toSet()
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+    }
+
+    val cookNowResult: StateFlow<CookNowResult> by lazy {
+        combine(allRecipes, cookNowSelection, pantryItems, cookNowAssumeStaples) { recipes, selected, pantry, staples ->
+            CookNowMatcher.match(recipes.map { it.data }, selected, pantry, staples)
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CookNowResult(emptyList(), emptyList()))
+    }
+
+    fun toggleCookNowChoice(id: String) {
+        val next = cookNowSelection.value.let { if (id in it) it - id else it + id }
+        viewModelScope.launch { repository.settingsStore.saveCookNowSelection(next) }
+    }
+
+    fun clearCookNowSelection() {
+        viewModelScope.launch { repository.settingsStore.saveCookNowSelection(emptySet()) }
+    }
+
+    fun setCookNowAssumeStaples(enabled: Boolean) {
+        viewModelScope.launch { repository.settingsStore.setCookNowAssumeStaples(enabled) }
+    }
+
+    /** Adds the one or two missing ingredients of a recipe to the shopping list. */
+    fun addCookNowMissingToShopping(match: CookNowMatch) {
+        viewModelScope.launch {
+            match.missing.forEach { ing ->
+                repository.addSingleIngredientToShoppingList(ing, ing.quantity, match.recipe.recipe.titleAr)
+            }
+            _snackbarEvents.tryEmit("أضيفت المكونات الناقصة إلى قائمة المقاضي")
+        }
     }
 
     fun setPendingShare(payload: PendingSharePayload?) {

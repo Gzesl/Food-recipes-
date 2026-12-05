@@ -6,7 +6,9 @@ import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.RecipeWithIngredients
 import com.example.data.preferences.AppSettings
 import com.example.data.updater.GitHubUpdater
+import com.example.domain.CookNowMatcher
 import com.example.domain.HalalSanitizer
+import com.example.domain.IngredientCatalog
 import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
 import com.example.domain.StockMatchLevel
@@ -134,6 +136,63 @@ class DomainLogicUnitTest {
         assertFalse(HalalSanitizer.isGroundedIn("بيرة", ""))
     }
 
+    private fun cookIng(name: String) = RecipeIngredientEntity(
+        recipeId = 1L,
+        nameAr = name,
+        normalizedKey = IngredientNormalizer.normalizeKey(name),
+        quantity = 1.0,
+        unit = "حبة"
+    )
+
+    @Test
+    fun ingredientCatalogTellsChickenAndMeatCutsApart() {
+        assertEquals(setOf("chicken_wings"), IngredientCatalog.satisfyingChoices("أجنحة الدجاج"))
+        assertEquals(setOf("chicken_breast"), IngredientCatalog.satisfyingChoices("صدر دجاج مقطع مكعبات"))
+        assertEquals(setOf("meat_minced"), IngredientCatalog.satisfyingChoices("لحم بقري مفروم"))
+        assertEquals(setOf("meat_bone_in"), IngredientCatalog.satisfyingChoices("لحم بالعظم"))
+        assertEquals(setOf("meat_slices"), IngredientCatalog.satisfyingChoices("شرائح لحم"))
+        // A recipe that only says "دجاج" can use any chicken cut.
+        assertEquals(5, IngredientCatalog.satisfyingChoices("دجاج").size)
+        // Broth is not meat.
+        assertEquals(setOf("broth"), IngredientCatalog.satisfyingChoices("مرق دجاج"))
+        assertEquals(setOf("olive_oil"), IngredientCatalog.satisfyingChoices("زيت زيتون"))
+        assertTrue("rice" in IngredientCatalog.satisfyingChoices("أرز بسمتي"))
+    }
+
+    @Test
+    fun cookNowFindsReadyAndAlmostReadyRecipesEasiestFirst() {
+        val wings = RecipeWithIngredients(
+            recipe = RecipeEntity(id = 1L, titleAr = "أجنحة بالفرن", difficultyScore = 4),
+            ingredients = listOf(cookIng("أجنحة دجاج"), cookIng("ثوم"), cookIng("ملح"), cookIng("ماء"))
+        )
+        val omelette = RecipeWithIngredients(
+            recipe = RecipeEntity(id = 2L, titleAr = "عجة", difficultyScore = 1),
+            ingredients = listOf(cookIng("بيض"), cookIng("بصل"), cookIng("زيت"))
+        )
+        val kabsa = RecipeWithIngredients(
+            recipe = RecipeEntity(id = 3L, titleAr = "كبسة", difficultyScore = 6),
+            ingredients = listOf(cookIng("دجاج بالعظم"), cookIng("أرز بسمتي"), cookIng("بصل"), cookIng("طماطم"), cookIng("بهارات كبسة"))
+        )
+        val recipes = listOf(kabsa, wings, omelette)
+
+        val result = CookNowMatcher.match(recipes, setOf("chicken_wings", "eggs", "onion", "garlic"), emptyList(), true)
+        assertEquals(listOf(2L, 1L), result.ready.map { it.recipe.recipe.id })
+        assertTrue(result.almost.isEmpty())
+
+        // Breasts do not make a wings recipe; staples count only when allowed.
+        val breasts = CookNowMatcher.match(recipes, setOf("chicken_breast", "garlic"), emptyList(), false)
+        assertTrue(breasts.ready.isEmpty())
+        assertEquals(listOf("أجنحة دجاج", "ملح"), breasts.almost.single { it.recipe.recipe.id == 1L }.missing.map { it.nameAr })
+
+        // Pantry stock counts as picked.
+        val pantry = listOf(
+            PantryItemEntity(nameAr = "دجاج", normalizedKey = IngredientNormalizer.normalizeKey("دجاج"), quantity = 1.0, unit = "كجم"),
+            PantryItemEntity(nameAr = "أرز", normalizedKey = IngredientNormalizer.normalizeKey("أرز"), quantity = 2.0, unit = "كجم")
+        )
+        val fromPantry = CookNowMatcher.match(recipes, setOf("onion"), pantry, true)
+        assertEquals(listOf("طماطم"), fromPantry.almost.single { it.recipe.recipe.id == 3L }.missing.map { it.nameAr })
+    }
+
     @Test
     fun ingredientNormalizerHandlesArabicAndUnits() {
         assertEquals(
@@ -231,6 +290,7 @@ class DomainLogicUnitTest {
         assertTrue(GitHubUpdater.isNewerVersion("v1.3.12", "1.2.7"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.2.30", "1.3.1"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.4.10", "1.3.9"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.5.12", "1.4.11"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }

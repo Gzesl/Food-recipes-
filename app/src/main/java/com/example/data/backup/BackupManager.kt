@@ -60,6 +60,8 @@ class BackupManager(
                         put("cookedCount", r.cookedCount)
                         put("isFavorite", r.isFavorite)
                         put("createdAt", r.createdAt)
+                        put("isSuggested", r.isSuggested)
+                        put("dishNameEn", r.dishNameEn)
                         put("ingredients", JSONArray().apply {
                             rw.ingredients.sortedBy { it.sortOrder }.forEach { ing ->
                                 put(JSONObject().apply {
@@ -148,7 +150,9 @@ class BackupManager(
                 extractedVisualText = obj.optString("extractedVisualText", ""),
                 cookedCount = obj.optInt("cookedCount", 0),
                 isFavorite = obj.optBoolean("isFavorite", false),
-                createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+                isSuggested = obj.optBoolean("isSuggested", false),
+                dishNameEn = obj.optString("dishNameEn", "")
             )
             val ingArr = obj.optJSONArray("ingredients") ?: JSONArray()
             val ingredients = mutableListOf<RecipeIngredientEntity>()
