@@ -1,0 +1,369 @@
+package com.example
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Kitchen
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.outlined.Kitchen
+import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.ShoppingCart
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.ui.ExtractionUiState
+import com.example.ui.MainViewModel
+import com.example.ui.PendingSharePayload
+import com.example.ui.components.AddRecipeBottomSheet
+import com.example.ui.screens.PantryScreen
+import com.example.ui.screens.RecipeDetailScreen
+import com.example.ui.screens.RecipesScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.ShoppingListScreen
+import com.example.ui.theme.WasfatiTheme
+
+object Routes {
+    const val RECIPES = "recipes"
+    const val SHOPPING = "shopping"
+    const val PANTRY = "pantry"
+    const val SETTINGS = "settings"
+    const val RECIPE_DETAIL = "recipe_detail/{recipeId}"
+    fun recipeDetail(id: Long) = "recipe_detail/$id"
+}
+
+private data class NavTabItem(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        handleIncomingShareIntent(intent)
+
+        setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                WasfatiTheme {
+                    WasfatiRootApp(viewModel = viewModel)
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        val uris = mutableListOf<Uri>()
+
+        if (action == Intent.ACTION_SEND) {
+            val singleUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (singleUri != null) uris.add(singleUri)
+        } else {
+            val multiUris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (multiUris != null) uris.addAll(multiUris)
+        }
+
+        if (sharedText.isNotBlank() || uris.isNotEmpty()) {
+            viewModel.setPendingShare(PendingSharePayload(text = sharedText, mediaUris = uris))
+        }
+    }
+}
+
+@Composable
+fun WasfatiRootApp(viewModel: MainViewModel) {
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val recipes by viewModel.filteredRecipes.collectAsStateWithLifecycle()
+    val allRecipes by viewModel.allRecipes.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
+    val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
+    val pantryItems by viewModel.pantryItems.collectAsStateWithLifecycle()
+    val shoppingItems by viewModel.shoppingItems.collectAsStateWithLifecycle()
+    val pendingShoppingCount by viewModel.pendingShoppingCount.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val extractionState by viewModel.extractionState.collectAsStateWithLifecycle()
+    val bulkImportState by viewModel.bulkImportState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val apiTestState by viewModel.apiTestState.collectAsStateWithLifecycle()
+    val pendingShare by viewModel.pendingShare.collectAsStateWithLifecycle()
+
+    var showAddSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(pendingShare) {
+        if (pendingShare != null) {
+            showAddSheet = true
+        }
+    }
+
+    LaunchedEffect(extractionState) {
+        val state = extractionState
+        if (state is ExtractionUiState.Success) {
+            showAddSheet = false
+            viewModel.setPendingShare(null)
+            viewModel.resetExtractionState()
+            navController.navigate(Routes.recipeDetail(state.recipeId))
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+    val showBottomBar = currentRoute in setOf(
+        Routes.RECIPES, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
+    )
+
+    val tabs = listOf(
+        NavTabItem(
+            route = Routes.RECIPES,
+            label = "الوصفات",
+            selectedIcon = Icons.Filled.MenuBook,
+            unselectedIcon = Icons.Outlined.MenuBook,
+            testTag = "nav_tab_recipes"
+        ),
+        NavTabItem(
+            route = Routes.SHOPPING,
+            label = "قائمة المقاضي",
+            selectedIcon = Icons.Filled.ShoppingCart,
+            unselectedIcon = Icons.Outlined.ShoppingCart,
+            testTag = "nav_tab_shopping"
+        ),
+        NavTabItem(
+            route = Routes.PANTRY,
+            label = "مخزون المطبخ",
+            selectedIcon = Icons.Filled.Kitchen,
+            unselectedIcon = Icons.Outlined.Kitchen,
+            testTag = "nav_tab_pantry"
+        ),
+        NavTabItem(
+            route = Routes.SETTINGS,
+            label = "الإعدادات",
+            selectedIcon = Icons.Filled.Settings,
+            unselectedIcon = Icons.Outlined.Settings,
+            testTag = "nav_tab_settings"
+        )
+    )
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            if (showBottomBar) {
+                NavigationBar {
+                    tabs.forEach { tab ->
+                        val selected = currentRoute == tab.route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = {
+                                navController.navigate(tab.route) {
+                                    popUpTo(Routes.RECIPES) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
+                            icon = {
+                                val icon = if (selected) tab.selectedIcon else tab.unselectedIcon
+                                if (tab.route == Routes.SHOPPING && pendingShoppingCount > 0) {
+                                    BadgedBox(
+                                        badge = { Badge { Text("$pendingShoppingCount") } }
+                                    ) {
+                                        Icon(icon, contentDescription = tab.label)
+                                    }
+                                } else {
+                                    Icon(icon, contentDescription = tab.label)
+                                }
+                            },
+                            label = { Text(tab.label) },
+                            modifier = Modifier.testTag(tab.testTag)
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = Routes.RECIPES,
+            modifier = Modifier.padding(innerPadding)
+        ) {
+            composable(Routes.RECIPES) {
+                RecipesScreen(
+                    recipes = recipes,
+                    totalCount = allRecipes.size,
+                    searchQuery = searchQuery,
+                    selectedFilter = selectedFilter,
+                    sortMode = sortMode,
+                    onSearchQueryChange = viewModel::onSearchQueryChanged,
+                    onFilterSelected = viewModel::onFilterSelected,
+                    onSortModeSelected = viewModel::onSortModeSelected,
+                    onRecipeClick = { id -> navController.navigate(Routes.recipeDetail(id)) },
+                    onToggleFavorite = viewModel::toggleFavorite,
+                    onOpenAddRecipe = {
+                        viewModel.resetExtractionState()
+                        showAddSheet = true
+                    },
+                    onOpenTelegramImport = {
+                        navController.navigate(Routes.SETTINGS) {
+                            popUpTo(Routes.RECIPES) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                )
+            }
+
+            composable(Routes.SHOPPING) {
+                ShoppingListScreen(
+                    items = shoppingItems,
+                    onTogglePurchased = viewModel::toggleShoppingPurchased,
+                    onAddManualItem = viewModel::addManualShoppingItem,
+                    onDeleteItem = viewModel::deleteShoppingItem,
+                    onClearPurchased = viewModel::clearPurchasedShopping
+                )
+            }
+
+            composable(Routes.PANTRY) {
+                PantryScreen(
+                    items = pantryItems,
+                    onAddOrUpdateItem = viewModel::addOrUpdatePantryItem,
+                    onAdjustItem = viewModel::adjustPantryItem,
+                    onDeleteItem = viewModel::deletePantryItem
+                )
+            }
+
+            composable(Routes.SETTINGS) {
+                SettingsScreen(
+                    settings = settings,
+                    apiTestState = apiTestState,
+                    bulkImportState = bulkImportState,
+                    updateState = updateState,
+                    onSaveGemini = viewModel::saveGeminiSettings,
+                    onTestGemini = viewModel::testGeminiConnection,
+                    onPickTelegramFile = viewModel::previewTelegramFile,
+                    onPickTelegramFolder = viewModel::previewTelegramFolder,
+                    onStartBulkImport = viewModel::startBulkImport,
+                    onTogglePauseBulk = viewModel::togglePauseBulkImport,
+                    onCancelBulk = viewModel::cancelBulkImport,
+                    onClearBulkState = viewModel::clearBulkImportState,
+                    onExportBackup = viewModel::exportBackup,
+                    onImportBackup = viewModel::importBackup,
+                    onSaveUpdateRepo = viewModel::saveUpdateRepoSettings,
+                    onCheckUpdatesNow = viewModel::checkForUpdatesNow
+                )
+            }
+
+            composable(
+                route = Routes.RECIPE_DETAIL,
+                arguments = listOf(navArgument("recipeId") { type = NavType.LongType })
+            ) { entry ->
+                val recipeId = entry.arguments?.getLong("recipeId") ?: 0L
+                val detail by viewModel.observeRecipeDetail(recipeId)
+                    .collectAsStateWithLifecycle(initialValue = null)
+
+                RecipeDetailScreen(
+                    detail = detail,
+                    onBack = { navController.popBackStack() },
+                    onAddMissingToShopping = { d ->
+                        viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr)
+                    },
+                    onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
+                    onUpdateIngredient = viewModel::updateIngredientQuantity,
+                    onMarkAsCooked = viewModel::markRecipeAsCooked,
+                    onDeleteRecipe = viewModel::deleteRecipe
+                )
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        AddRecipeBottomSheet(
+            initialText = pendingShare?.text.orEmpty(),
+            initialMediaUris = pendingShare?.mediaUris.orEmpty(),
+            hasApiKey = settings.geminiApiKey.isNotBlank(),
+            extractionState = extractionState,
+            onDismiss = {
+                showAddSheet = false
+                viewModel.setPendingShare(null)
+                viewModel.resetExtractionState()
+            },
+            onExtract = { text, uris ->
+                viewModel.extractSingleRecipe(text, uris)
+            },
+            onNavigateToSettings = {
+                navController.navigate(Routes.SETTINGS) {
+                    popUpTo(Routes.RECIPES) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            }
+        )
+    }
+}

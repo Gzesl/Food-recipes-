@@ -1,0 +1,551 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.WasfatiApp
+import com.example.data.importer.TelegramParseSummary
+import com.example.data.local.PantryItemEntity
+import com.example.data.local.RecipeIngredientEntity
+import com.example.data.local.ShoppingItemEntity
+import com.example.data.preferences.AppSettings
+import com.example.data.repository.RecipeDisplayModel
+import com.example.data.repository.RecipeRepository
+import com.example.data.updater.GitHubUpdater
+import com.example.data.updater.UpdateCheckResult
+import com.example.data.updater.UpdateCheckWorker
+import com.example.domain.RecipePantryMatch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class RecipeFilter(val labelAr: String) {
+    ALL("الكل"),
+    VERY_EASY("سهل جداً"),
+    EASY("سهل"),
+    MEDIUM("متوسط"),
+    HARD("صعب"),
+    PANTRY_READY("متوفر بالمخزون"),
+    HALAL_SUBS("بدائل حلال"),
+    ESTIMATED("تقديرية")
+}
+
+enum class RecipeSortMode(val labelAr: String) {
+    EASIEST_FIRST("الأسهل أولاً"),
+    FASTEST_FIRST("الأسرع أولاً"),
+    MOST_AVAILABLE("الأكثر توفراً"),
+    NEWEST_FIRST("الأحدث")
+}
+
+sealed interface ExtractionUiState {
+    data object Idle : ExtractionUiState
+    data class Extracting(val message: String) : ExtractionUiState
+    data class Success(val recipeId: Long, val titleAr: String) : ExtractionUiState
+    data class Error(val message: String) : ExtractionUiState
+}
+
+sealed interface BulkImportUiState {
+    data object Idle : BulkImportUiState
+    data class Preview(val summary: TelegramParseSummary) : BulkImportUiState
+    data class Running(
+        val fileName: String,
+        val total: Int,
+        val processed: Int,
+        val succeeded: Int,
+        val failed: Int,
+        val isPaused: Boolean = false,
+        val currentPreview: String = ""
+    ) : BulkImportUiState
+    data class Completed(
+        val fileName: String,
+        val total: Int,
+        val succeeded: Int,
+        val failed: Int,
+        val errors: List<String>
+    ) : BulkImportUiState
+    data class Error(val message: String) : BulkImportUiState
+}
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class ResultReady(val result: UpdateCheckResult) : UpdateUiState
+}
+
+sealed interface ApiTestUiState {
+    data object Idle : ApiTestUiState
+    data object Testing : ApiTestUiState
+    data class Success(val message: String) : ApiTestUiState
+    data class Error(val message: String) : ApiTestUiState
+}
+
+data class PendingSharePayload(
+    val text: String = "",
+    val mediaUris: List<Uri> = emptyList()
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository: RecipeRepository =
+        (application as WasfatiApp).repository
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _selectedFilter = MutableStateFlow(RecipeFilter.ALL)
+    val selectedFilter: StateFlow<RecipeFilter> = _selectedFilter.asStateFlow()
+
+    // Default primary view strictly sorts easiest to hardest
+    private val _sortMode = MutableStateFlow(RecipeSortMode.EASIEST_FIRST)
+    val sortMode: StateFlow<RecipeSortMode> = _sortMode.asStateFlow()
+
+    private val _extractionState = MutableStateFlow<ExtractionUiState>(ExtractionUiState.Idle)
+    val extractionState: StateFlow<ExtractionUiState> = _extractionState.asStateFlow()
+
+    private val _bulkImportState = MutableStateFlow<BulkImportUiState>(BulkImportUiState.Idle)
+    val bulkImportState: StateFlow<BulkImportUiState> = _bulkImportState.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    private val _apiTestState = MutableStateFlow<ApiTestUiState>(ApiTestUiState.Idle)
+    val apiTestState: StateFlow<ApiTestUiState> = _apiTestState.asStateFlow()
+
+    private val _pendingShare = MutableStateFlow<PendingSharePayload?>(null)
+    val pendingShare: StateFlow<PendingSharePayload?> = _pendingShare.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarEvents = _snackbarEvents.asSharedFlow()
+
+    private var bulkJob: Job? = null
+    private var bulkPaused = false
+
+    val allRecipes: StateFlow<List<RecipeDisplayModel>> =
+        repository.observeRecipesWithPantryMatch()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val filteredRecipes: StateFlow<List<RecipeDisplayModel>> = combine(
+        allRecipes,
+        _searchQuery,
+        _selectedFilter,
+        _sortMode
+    ) { list, query, filter, sort ->
+        val q = query.trim().lowercase()
+        val filtered = list.filter { item ->
+            val r = item.data.recipe
+            val matchesQuery = q.isBlank() ||
+                r.titleAr.lowercase().contains(q) ||
+                r.summaryAr.lowercase().contains(q) ||
+                item.data.ingredients.any { it.nameAr.lowercase().contains(q) }
+
+            val matchesFilter = when (filter) {
+                RecipeFilter.ALL -> true
+                RecipeFilter.VERY_EASY -> r.difficultyScore <= 2
+                RecipeFilter.EASY -> r.difficultyScore in 3..4
+                RecipeFilter.MEDIUM -> r.difficultyScore in 5..7
+                RecipeFilter.HARD -> r.difficultyScore >= 8
+                RecipeFilter.PANTRY_READY -> item.pantryMatch.totalCount > 0 && item.pantryMatch.missingCount == 0
+                RecipeFilter.HALAL_SUBS -> r.hasHalalSubstitutions
+                RecipeFilter.ESTIMATED -> r.hasEstimatedQuantities
+            }
+            matchesQuery && matchesFilter
+        }
+
+        when (sort) {
+            RecipeSortMode.EASIEST_FIRST -> filtered.sortedWith(
+                compareBy<RecipeDisplayModel> { it.data.recipe.difficultyScore }
+                    .thenBy { it.data.recipe.totalTimeMinutes }
+                    .thenByDescending { it.data.recipe.createdAt }
+            )
+            RecipeSortMode.FASTEST_FIRST -> filtered.sortedWith(
+                compareBy<RecipeDisplayModel> { it.data.recipe.totalTimeMinutes }
+                    .thenBy { it.data.recipe.difficultyScore }
+            )
+            RecipeSortMode.MOST_AVAILABLE -> filtered.sortedWith(
+                compareByDescending<RecipeDisplayModel> { it.pantryMatch.readinessRatio }
+                    .thenBy { it.data.recipe.difficultyScore }
+            )
+            RecipeSortMode.NEWEST_FIRST -> filtered.sortedByDescending { it.data.recipe.createdAt }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pantryItems: StateFlow<List<PantryItemEntity>> =
+        repository.observePantryItems()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shoppingItems: StateFlow<List<ShoppingItemEntity>> =
+        repository.observeShoppingItems()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pendingShoppingCount: StateFlow<Int> =
+        repository.observePendingShoppingCount()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val settings: StateFlow<AppSettings> =
+        repository.settingsStore.settingsFlow
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
+    fun observeRecipeDetail(recipeId: Long) = repository.observeRecipeDetail(recipeId)
+
+    fun onSearchQueryChanged(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun onFilterSelected(filter: RecipeFilter) {
+        _selectedFilter.value = filter
+    }
+
+    fun onSortModeSelected(mode: RecipeSortMode) {
+        _sortMode.value = mode
+    }
+
+    fun setPendingShare(payload: PendingSharePayload?) {
+        _pendingShare.value = payload
+    }
+
+    fun resetExtractionState() {
+        _extractionState.value = ExtractionUiState.Idle
+    }
+
+    fun extractSingleRecipe(inputTextOrUrl: String, mediaUris: List<Uri>) {
+        if (inputTextOrUrl.isBlank() && mediaUris.isEmpty()) {
+            _extractionState.value = ExtractionUiState.Error("يرجى إدخال رابط فيديو أو نص الوصفة أو إرفاق ملف.")
+            return
+        }
+        viewModelScope.launch {
+            _extractionState.value = ExtractionUiState.Extracting(
+                if (mediaUris.isNotEmpty()) {
+                    "جاري قراءة النصوص داخل الفيديو/الصور واستخراج الوصفة الحلال..."
+                } else {
+                    "جاري جلب بيانات الرابط وقراءة الوصفة بالذكاء الاصطناعي..."
+                }
+            )
+            try {
+                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris)
+                val savedTitle = allRecipes.value.firstOrNull { it.data.recipe.id == id }?.data?.recipe?.titleAr
+                    ?: "الوصفة الجديدة"
+                _extractionState.value = ExtractionUiState.Success(id, savedTitle)
+                _snackbarEvents.tryEmit("تم حفظ الوصفة وترتيبها حسب السهولة ✓")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _extractionState.value = ExtractionUiState.Error(
+                    e.localizedMessage ?: "حدث خطأ أثناء استخراج الوصفة."
+                )
+            }
+        }
+    }
+
+    fun previewTelegramFile(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val summary = repository.parseTelegramUri(uri)
+                if (summary.posts.isEmpty()) {
+                    _bulkImportState.value = BulkImportUiState.Error(
+                        "لم يتم العثور على منشورات وصفات أو روابط صالحة داخل (${summary.fileName})."
+                    )
+                } else {
+                    _bulkImportState.value = BulkImportUiState.Preview(summary)
+                }
+            } catch (e: Exception) {
+                _bulkImportState.value = BulkImportUiState.Error(
+                    e.localizedMessage ?: "تعذر قراءة ملف تيليجرام."
+                )
+            }
+        }
+    }
+
+    fun previewTelegramFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            try {
+                val summary = repository.parseTelegramFolder(treeUri)
+                if (summary.posts.isEmpty()) {
+                    _bulkImportState.value = BulkImportUiState.Error(
+                        "لم يتم العثور على ملفات result.json أو messages.html تحتوي على وصفات في المجلد."
+                    )
+                } else {
+                    _bulkImportState.value = BulkImportUiState.Preview(summary)
+                }
+            } catch (e: Exception) {
+                _bulkImportState.value = BulkImportUiState.Error(
+                    e.localizedMessage ?: "تعذر قراءة مجلد تيليجرام."
+                )
+            }
+        }
+    }
+
+    fun startBulkImport(summary: TelegramParseSummary) {
+        bulkJob?.cancel()
+        bulkPaused = false
+        bulkJob = viewModelScope.launch {
+            val total = summary.posts.size
+            var processed = 0
+            var succeeded = 0
+            var failed = 0
+            val errors = mutableListOf<String>()
+
+            // Process in chunks of 5 posts for fast, reliable batching of 150-200+ recipes
+            val chunks = summary.posts.chunked(5)
+            for (chunk in chunks) {
+                while (bulkPaused) {
+                    _bulkImportState.value = BulkImportUiState.Running(
+                        fileName = summary.fileName,
+                        total = total,
+                        processed = processed,
+                        succeeded = succeeded,
+                        failed = failed,
+                        isPaused = true,
+                        currentPreview = "متوقف مؤقتاً..."
+                    )
+                    delay(400)
+                }
+
+                val previewText = chunk.firstOrNull()?.rawText?.take(60).orEmpty()
+                _bulkImportState.value = BulkImportUiState.Running(
+                    fileName = summary.fileName,
+                    total = total,
+                    processed = processed,
+                    succeeded = succeeded,
+                    failed = failed,
+                    isPaused = false,
+                    currentPreview = previewText
+                )
+
+                try {
+                    val resMap = repository.processTelegramBatchChunk(chunk, summary.mediaUriMap)
+                    chunk.forEach { post ->
+                        processed++
+                        val r = resMap[post.postId]
+                        if (r != null && r.isSuccess) {
+                            succeeded++
+                        } else {
+                            failed++
+                            val msg = r?.exceptionOrNull()?.localizedMessage ?: "خطأ غير معروف"
+                            if (errors.size < 25) {
+                                errors.add("${post.postId}: $msg")
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // If the entire API call fails (e.g. missing API key / auth error), abort early cleanly
+                    if (e.message?.contains("API", ignoreCase = true) == true &&
+                        (e.message?.contains("مفتاح") == true || e.message?.contains("401") == true || e.message?.contains("403") == true)
+                    ) {
+                        _bulkImportState.value = BulkImportUiState.Error(e.message ?: "خطأ في مفتاح API")
+                        return@launch
+                    }
+                    processed += chunk.size
+                    failed += chunk.size
+                    if (errors.size < 25) {
+                        errors.add(e.localizedMessage ?: "فشل دفعة")
+                    }
+                }
+
+                // Gentle throttle to stay friendly with Gemini rate limits on large 200+ imports
+                delay(350)
+            }
+
+            _bulkImportState.value = BulkImportUiState.Completed(
+                fileName = summary.fileName,
+                total = total,
+                succeeded = succeeded,
+                failed = failed,
+                errors = errors
+            )
+            _snackbarEvents.tryEmit("اكتمل استيراد $succeeded وصفة بنجاح")
+        }
+    }
+
+    fun togglePauseBulkImport() {
+        bulkPaused = !bulkPaused
+    }
+
+    fun cancelBulkImport() {
+        bulkJob?.cancel()
+        bulkPaused = false
+        _bulkImportState.value = BulkImportUiState.Idle
+    }
+
+    fun clearBulkImportState() {
+        _bulkImportState.value = BulkImportUiState.Idle
+    }
+
+    fun toggleFavorite(recipeId: Long, current: Boolean) {
+        viewModelScope.launch { repository.toggleFavorite(recipeId, current) }
+    }
+
+    fun deleteRecipe(recipeId: Long) {
+        viewModelScope.launch {
+            repository.deleteRecipe(recipeId)
+            _snackbarEvents.tryEmit("تم حذف الوصفة")
+        }
+    }
+
+    fun updateIngredientQuantity(ing: RecipeIngredientEntity, newQty: Double, newUnit: String) {
+        viewModelScope.launch {
+            repository.updateIngredientQuantity(ing, newQty, newUnit)
+            _snackbarEvents.tryEmit("تم تحديث مقدار (${ing.nameAr})")
+        }
+    }
+
+    fun addMissingToShoppingList(match: RecipePantryMatch, recipeTitleAr: String) {
+        viewModelScope.launch {
+            val count = repository.addMissingToShoppingList(match, recipeTitleAr)
+            val msg = if (count > 0) {
+                "تمت إضافة $count مكون حلال ناقص إلى قائمة المقاضي"
+            } else {
+                "جميع مكونات هذه الوصفة متوفرة في مخزون المطبخ!"
+            }
+            _snackbarEvents.tryEmit(msg)
+        }
+    }
+
+    fun addSingleIngredientToShopping(ing: RecipeIngredientEntity, missingQty: Double, recipeTitleAr: String) {
+        viewModelScope.launch {
+            repository.addSingleIngredientToShoppingList(ing, missingQty, recipeTitleAr)
+            _snackbarEvents.tryEmit("أضيف (${ing.nameAr}) إلى قائمة المقاضي")
+        }
+    }
+
+    fun addManualShoppingItem(nameAr: String, quantity: Double, unit: String) {
+        if (nameAr.isBlank()) return
+        viewModelScope.launch {
+            repository.addManualShoppingItem(nameAr, quantity, unit)
+            _snackbarEvents.tryEmit("أضيف ($nameAr) إلى قائمة المقاضي")
+        }
+    }
+
+    fun toggleShoppingPurchased(item: ShoppingItemEntity) {
+        viewModelScope.launch {
+            val next = !item.isPurchased
+            repository.markShoppingItemPurchased(item, next)
+            if (next) {
+                _snackbarEvents.tryEmit("تم الشراء وأضيف (${item.nameAr}) لمخزون المطبخ ✓")
+            }
+        }
+    }
+
+    fun deleteShoppingItem(id: Long) {
+        viewModelScope.launch { repository.deleteShoppingItem(id) }
+    }
+
+    fun clearPurchasedShopping() {
+        viewModelScope.launch {
+            repository.clearPurchasedShopping()
+            _snackbarEvents.tryEmit("تم مسح المشتريات المكتملة")
+        }
+    }
+
+    fun markRecipeAsCooked(recipeId: Long) {
+        viewModelScope.launch {
+            val summary = repository.markRecipeAsCooked(recipeId)
+            if (summary != null) {
+                val msg = if (summary.deductedCount > 0) {
+                    "تم الطبخ! خُصمت كميات ${summary.deductedCount} مكونات من مخزون المطبخ."
+                } else {
+                    "تم تسجيل طبخ (${summary.recipeTitleAr}) بنجاح!"
+                }
+                _snackbarEvents.tryEmit(msg)
+            }
+        }
+    }
+
+    fun addOrUpdatePantryItem(nameAr: String, quantity: Double, unit: String) {
+        if (nameAr.isBlank()) return
+        viewModelScope.launch {
+            repository.addQuantityToPantry(nameAr = nameAr, quantity = quantity, unit = unit)
+            _snackbarEvents.tryEmit("تم حفظ ($nameAr) في مخزون المطبخ")
+        }
+    }
+
+    fun adjustPantryItem(item: PantryItemEntity, newQty: Double, newUnit: String = item.unit) {
+        viewModelScope.launch {
+            repository.updatePantryItem(item, newQty, newUnit)
+        }
+    }
+
+    fun deletePantryItem(id: Long) {
+        viewModelScope.launch { repository.deletePantryItem(id) }
+    }
+
+    fun saveGeminiSettings(apiKey: String, model: String) {
+        viewModelScope.launch {
+            repository.settingsStore.saveGeminiConfig(apiKey, model)
+            _apiTestState.value = ApiTestUiState.Idle
+            _snackbarEvents.tryEmit("تم حفظ إعدادات Gemini API")
+        }
+    }
+
+    fun testGeminiConnection(apiKey: String, model: String) {
+        viewModelScope.launch {
+            _apiTestState.value = ApiTestUiState.Testing
+            repository.settingsStore.saveGeminiConfig(apiKey, model)
+            val res = repository.geminiExtractor.testConnection(apiKey, model)
+            _apiTestState.value = res.fold(
+                onSuccess = { ApiTestUiState.Success(it) },
+                onFailure = { ApiTestUiState.Error(it.localizedMessage ?: "فشل اختبار الاتصال") }
+            )
+        }
+    }
+
+    fun saveUpdateRepoSettings(owner: String, repo: String, periodicEnabled: Boolean) {
+        viewModelScope.launch {
+            repository.settingsStore.saveUpdateRepoConfig(owner, repo, periodicEnabled)
+            UpdateCheckWorker.schedulePeriodicChecks(getApplication(), periodicEnabled)
+            _snackbarEvents.tryEmit("تم حفظ إعدادات التحديثات")
+        }
+    }
+
+    fun checkForUpdatesNow(ownerOverride: String? = null, repoOverride: String? = null) {
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Checking
+            val snap = repository.settingsStore.getSnapshot()
+            val owner = ownerOverride?.trim()?.ifBlank { snap.githubOwner } ?: snap.githubOwner
+            val repo = repoOverride?.trim()?.ifBlank { snap.githubRepo } ?: snap.githubRepo
+            val result = GitHubUpdater.checkLatestRelease(owner, repo)
+            if (result is UpdateCheckResult.UpdateAvailable) {
+                repository.settingsStore.recordUpdateCheck(
+                    result.release.tagName,
+                    result.release.apkDownloadUrl ?: result.release.htmlUrl
+                )
+            } else if (result is UpdateCheckResult.UpToDate) {
+                repository.settingsStore.recordUpdateCheck("", "")
+            }
+            _updateState.value = UpdateUiState.ResultReady(result)
+        }
+    }
+
+    fun exportBackup(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val res = repository.exportBackup(uri)
+                _snackbarEvents.tryEmit("تم تصدير ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون")
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "فشل تصدير النسخة الاحتياطية")
+            }
+        }
+    }
+
+    fun importBackup(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val res = repository.importBackup(uri)
+                _snackbarEvents.tryEmit("تمت استعادة ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون")
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "فشل استعادة النسخة الاحتياطية")
+            }
+        }
+    }
+}

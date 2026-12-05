@@ -1,0 +1,118 @@
+package com.example.data.local
+
+import androidx.room.Embedded
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import androidx.room.Relation
+
+@Entity(
+    tableName = "recipes",
+    indices = [
+        Index(value = ["difficultyScore", "totalTimeMinutes"]),
+        Index(value = ["sourceUrl"]),
+        Index(value = ["sourcePostId"])
+    ]
+)
+data class RecipeEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val titleAr: String,
+    val summaryAr: String = "",
+    val sourcePlatform: String = "يدوي",
+    val sourceUrl: String = "",
+    val sourcePostId: String = "",
+    val sourceLanguage: String = "العربية",
+    val difficultyScore: Int = 3,
+    val difficultyLabelAr: String = "سهل",
+    val prepTimeMinutes: Int = 10,
+    val cookTimeMinutes: Int = 15,
+    val totalTimeMinutes: Int = 25,
+    val servings: Int = 2,
+    val hasEstimatedQuantities: Boolean = false,
+    val hasHalalSubstitutions: Boolean = false,
+    val halalSubstitutionSummaryAr: String = "",
+    val stepsJson: String = "[]",
+    val substitutionsJson: String = "[]",
+    val extractedVisualText: String = "",
+    val thumbnailUri: String = "",
+    val cookedCount: Int = 0,
+    val isFavorite: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "recipe_ingredients",
+    foreignKeys = [
+        ForeignKey(
+            entity = RecipeEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["recipeId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["recipeId"]), Index(value = ["normalizedKey"])]
+)
+data class RecipeIngredientEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val recipeId: Long,
+    val nameAr: String,
+    val normalizedKey: String,
+    val quantity: Double,
+    val unit: String,
+    val isEstimated: Boolean = false,
+    val halalNote: String = "",
+    val sortOrder: Int = 0
+)
+
+data class RecipeWithIngredients(
+    @Embedded val recipe: RecipeEntity,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "recipeId"
+    )
+    val ingredients: List<RecipeIngredientEntity>
+)
+
+@Entity(
+    tableName = "pantry_items",
+    indices = [Index(value = ["normalizedKey"], unique = true)]
+)
+data class PantryItemEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val nameAr: String,
+    val normalizedKey: String,
+    val quantity: Double,
+    val unit: String,
+    val status: String = PantryStatus.AVAILABLE,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "shopping_items",
+    indices = [Index(value = ["normalizedKey"]), Index(value = ["isPurchased"])]
+)
+data class ShoppingItemEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val nameAr: String,
+    val normalizedKey: String,
+    val quantity: Double,
+    val unit: String,
+    val recipeId: Long? = null,
+    val recipeTitleAr: String = "",
+    val isPurchased: Boolean = false,
+    val halalNote: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+object PantryStatus {
+    const val AVAILABLE = "متوفر"
+    const val LOW = "قليل"
+    const val OUT = "منتهي"
+}
+
+data class HalalSubstitutionRecord(
+    val originalItem: String,
+    val halalReplacement: String,
+    val reasonAr: String
+)

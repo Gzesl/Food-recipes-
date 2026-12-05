@@ -1,0 +1,28 @@
+package com.example
+
+import android.app.Application
+import com.example.data.preferences.SettingsStore
+import com.example.data.repository.RecipeRepository
+import com.example.data.updater.UpdateCheckWorker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class WasfatiApp : Application() {
+
+    lateinit var repository: RecipeRepository
+        private set
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onCreate() {
+        super.onCreate()
+        repository = RecipeRepository(this)
+        UpdateCheckWorker.ensureChannel(this)
+        appScope.launch {
+            val settings = SettingsStore(this@WasfatiApp).getSnapshot()
+            UpdateCheckWorker.schedulePeriodicChecks(this@WasfatiApp, settings.periodicUpdateEnabled)
+        }
+    }
+}
