@@ -5,17 +5,20 @@ import com.example.data.local.PantryStatus
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.RecipeWithIngredients
 
-enum class ChoiceCategory(val labelAr: String, val emoji: String) {
-    POULTRY("دجاج وطيور", "🍗"),
-    MEAT("لحوم", "🥩"),
-    SEAFOOD("أسماك وبحريات", "🐟"),
-    VEGETABLES("خضار", "🥕"),
-    FRUITS("فواكه وحمضيات", "🍋"),
-    DAIRY_EGGS("ألبان وبيض", "🥚"),
-    GRAINS("أرز ومعكرونة وخبز", "🍚"),
-    LEGUMES("بقوليات", "🫘"),
-    SAUCES("صلصات ومعلبات", "🥫"),
-    STAPLES("أساسيات وبهارات", "🧂")
+enum class ChoiceCategory(val labelAr: String) {
+    POULTRY("دجاج وطيور"),
+    MEAT("لحوم"),
+    SEAFOOD("أسماك وبحريات"),
+    FROZEN("المجمدات والجاهزات"),
+    VEGETABLES("خضار"),
+    FRUITS("فواكه وحمضيات"),
+    DAIRY_EGGS("ألبان وأجبان وبيض"),
+    BAKERY("خبز ومخبوزات"),
+    GRAINS("أرز ومعكرونة وحبوب"),
+    LEGUMES("بقوليات"),
+    SAUCES("صلصات ومعلبات"),
+    STAPLES("أساسيات وبهارات"),
+    CUSTOM("أصناف أضفتها")
 }
 
 /**
@@ -31,7 +34,9 @@ data class IngredientChoice(
     val group: String? = null,
     val cutWords: List<String> = emptyList(),
     /** Salt, oil, spices...: counted as available when the user allows it. */
-    val isStaple: Boolean = false
+    val isStaple: Boolean = false,
+    /** For items the user (or the AI lookup) added: the store section, e.g. "المجمدات". */
+    val sectionAr: String = ""
 )
 
 object IngredientCatalog {
@@ -68,6 +73,22 @@ object IngredientCatalog {
         cut("fish_whole", "سمك كامل", ChoiceCategory.SEAFOOD, "fish", "كامل", "كامله", "whole"),
         c("shrimp", "روبيان", ChoiceCategory.SEAFOOD, "روبيان", "جمبري", "قريدس", "shrimp", "prawns", "prawn"),
         c("tuna", "تونة معلبة", ChoiceCategory.SEAFOOD, "تونه", "tuna"),
+        // Frozen & ready-made (checked before the chicken/meat groups: "برقر دجاج" is not raw chicken)
+        c("frozen_breaded_burger", "برقر دجاج بالبقسماط", ChoiceCategory.FROZEN, "برقر دجاج", "برجر دجاج", "برغر دجاج", "برقر دجاج بالبقسماط", "chicken burger"),
+        c("frozen_zinger", "زنجر", ChoiceCategory.FROZEN, "زنجر", "زينجر", "zinger"),
+        c("frozen_mashab", "مسحب دجاج", ChoiceCategory.FROZEN, "مسحب", "مسحب دجاج", "دجاج مسحب"),
+        c("frozen_nuggets", "نجت دجاج", ChoiceCategory.FROZEN, "نجت", "ناجت", "ناجتس", "نقتس", "nuggets", "chicken nuggets"),
+        c("frozen_strips", "ستربس دجاج", ChoiceCategory.FROZEN, "ستربس", "استربس", "strips", "chicken strips", "tenders"),
+        c("frozen_chicken_shawarma", "شاورما دجاج مجمدة", ChoiceCategory.FROZEN, "شاورما دجاج مجمده", "شاورما مجمده", "frozen shawarma"),
+        c("frozen_beef_burger", "برقر لحم", ChoiceCategory.FROZEN, "برقر لحم", "برجر لحم", "برغر لحم", "beef burger", "beef patty", "beef patties"),
+        c("frozen_kebab", "كباب لحم مجمد", ChoiceCategory.FROZEN, "كباب مجمد", "كباب لحم مجمد", "frozen kebab"),
+        c("frozen_kofta", "كفتة مجمدة", ChoiceCategory.FROZEN, "كفته مجمده", "frozen kofta"),
+        c("frozen_fries", "بطاطس مجمدة", ChoiceCategory.FROZEN, "بطاطس مجمده", "فرايز", "بطاطس فرايز", "بطاطس صابع", "french fries", "fries"),
+        c("frozen_onion_rings", "حلقات بصل", ChoiceCategory.FROZEN, "حلقات بصل", "حلقات البصل", "onion rings"),
+        c("frozen_mozzarella_sticks", "أصابع موزاريلا", ChoiceCategory.FROZEN, "اصابع موزاريلا", "اصابع موزريلا", "اصابع جبن", "mozzarella sticks"),
+        c("frozen_sambosa", "سمبوسة جاهزة", ChoiceCategory.FROZEN, "سمبوسه", "سمبوسك", "sambosa", "samosa", "samosas"),
+        c("frozen_spring_rolls", "سبرينغ رول", ChoiceCategory.FROZEN, "سبرينغ رول", "سبرنق رول", "سبرينج رول", "spring roll", "spring rolls"),
+        c("frozen_vegetables", "خضار مجمدة", ChoiceCategory.FROZEN, "خضار مجمده", "خضار مشكله مجمده", "خضروات مجمده", "frozen vegetables", "mixed vegetables"),
         // Vegetables
         c("onion", "بصل", ChoiceCategory.VEGETABLES, "بصل", "بصله", "onion", "onions"),
         c("garlic", "ثوم", ChoiceCategory.VEGETABLES, "ثوم", "garlic"),
@@ -110,14 +131,24 @@ object IngredientCatalog {
         c("cheese_feta", "جبن أبيض / فيتا", ChoiceCategory.DAIRY_EGGS, "فيتا", "جبن ابيض", "جبنه بيضاء", "feta"),
         c("cheese_cream", "جبن كريمي", ChoiceCategory.DAIRY_EGGS, "جبن كريمي", "جبنه كريمي", "cream cheese"),
         c("parmesan", "جبن بارميزان", ChoiceCategory.DAIRY_EGGS, "بارميزان", "parmesan"),
-        // Grains, pasta, bread
+        c("halloumi", "جبن حلوم", ChoiceCategory.DAIRY_EGGS, "حلوم", "حلومي", "halloumi"),
+        c("cheese_slices", "جبن شرائح", ChoiceCategory.DAIRY_EGGS, "جبن شرائح", "شرائح جبن", "cheese slices"),
+        c("evaporated_milk", "حليب مبخر", ChoiceCategory.DAIRY_EGGS, "حليب مبخر", "حليب مكثف", "evaporated milk", "condensed milk"),
+        // Bread & bakery
+        c("bread_arabic", "خبز عربي", ChoiceCategory.BAKERY, "خبز", "خبز عربي", "عيش", "بيتا", "bread", "pita"),
+        c("toast", "خبز توست", ChoiceCategory.BAKERY, "توست", "خبز توست", "toast"),
+        c("burger_buns", "خبز برقر", ChoiceCategory.BAKERY, "خبز برقر", "خبز برجر", "عيش برقر", "burger bun", "burger buns"),
+        c("samoli", "خبز صامولي", ChoiceCategory.BAKERY, "صامولي", "صمون", "خبز صامولي", "hot dog bun", "sub roll"),
+        c("tortilla", "خبز تورتيلا", ChoiceCategory.BAKERY, "تورتيلا", "خبز تورتيلا", "خبز صاج", "صاج", "tortilla", "wrap"),
+        c("sambosa_sheets", "رقائق سمبوسة", ChoiceCategory.BAKERY, "رقائق سمبوسه", "ورق سمبوسه", "عجينه سمبوسه", "رقائق سبرينغ رول", "samosa sheets", "spring roll sheets"),
+        c("puff_pastry", "عجينة بف باستري", ChoiceCategory.BAKERY, "بف باستري", "عجينه بف", "عجينه منفوخه", "puff pastry"),
+        c("breadcrumbs", "بقسماط / فتات خبز", ChoiceCategory.BAKERY, "بقسماط", "فتات خبز", "بانكو", "breadcrumbs", "panko"),
+        // Grains, pasta
         c("rice_basmati", "أرز بسمتي", ChoiceCategory.GRAINS, "بسمتي", "basmati"),
         c("rice_egyptian", "أرز مصري", ChoiceCategory.GRAINS, "ارز مصري", "رز مصري", "ارز قصير", "short grain"),
         c("rice", "أرز (أي نوع)", ChoiceCategory.GRAINS, "ارز", "رز", "rice"),
         c("pasta", "معكرونة", ChoiceCategory.GRAINS, "معكرونه", "مكرونه", "باستا", "سباغيتي", "اسباجتي", "بيني", "pasta", "spaghetti", "penne"),
         c("noodles", "نودلز", ChoiceCategory.GRAINS, "نودلز", "اندومي", "noodles", "ramen", "رامن"),
-        c("bread_arabic", "خبز عربي", ChoiceCategory.GRAINS, "خبز", "عيش", "تورتيلا", "bread", "tortilla", "pita"),
-        c("toast", "خبز توست", ChoiceCategory.GRAINS, "توست", "toast"),
         c("flour", "طحين", ChoiceCategory.GRAINS, "طحين", "دقيق", "flour"),
         c("bulgur", "برغل", ChoiceCategory.GRAINS, "برغل", "bulgur"),
         c("oats", "شوفان", ChoiceCategory.GRAINS, "شوفان", "oats"),
@@ -142,6 +173,12 @@ object IngredientCatalog {
         c("vinegar", "خل", ChoiceCategory.SAUCES, "خل", "vinegar"),
         c("broth", "مرقة / مكعبات مرق", ChoiceCategory.SAUCES, "مرق", "مرقه", "ماجي", "stock", "broth", "bouillon"),
         c("honey", "عسل", ChoiceCategory.SAUCES, "عسل", "honey"),
+        c("bbq_sauce", "صوص باربكيو", ChoiceCategory.SAUCES, "باربكيو", "باربيكيو", "bbq", "barbecue"),
+        c("garlic_sauce", "ثومية", ChoiceCategory.SAUCES, "ثوميه", "صوص ثوم", "garlic sauce", "toum"),
+        c("sweet_chili", "صوص سويت تشيلي", ChoiceCategory.SAUCES, "سويت تشيلي", "sweet chili"),
+        c("pizza_sauce", "صلصة بيتزا", ChoiceCategory.SAUCES, "صلصه بيتزا", "صوص بيتزا", "pizza sauce"),
+        c("cheese_sauce", "صوص جبن", ChoiceCategory.SAUCES, "صوص جبن", "صوص شيدر", "cheese sauce"),
+        c("olives", "زيتون", ChoiceCategory.SAUCES, "زيتون", "olives"),
         // Staples & spices (can count as always available)
         c("salt", "ملح", ChoiceCategory.STAPLES, "ملح", "salt", staple = true),
         c("black_pepper", "فلفل أسود", ChoiceCategory.STAPLES, "فلفل اسود", "فلفل", "black pepper", "pepper", staple = true),
@@ -162,7 +199,44 @@ object IngredientCatalog {
 
     val BY_ID: Map<String, IngredientChoice> = ALL.associateBy { it.id }
 
-    fun byCategory(): Map<ChoiceCategory, List<IngredientChoice>> = ALL.groupBy { it.category }
+    /** Items the user added (by hand or through the AI lookup); kept in the app settings. */
+    @Volatile
+    var customItems: List<IngredientChoice> = emptyList()
+        private set
+
+    fun setCustomItems(items: List<IngredientChoice>) {
+        customItems = items.filter { it.id.startsWith(CUSTOM_PREFIX) && it.id !in BY_ID }
+    }
+
+    const val CUSTOM_PREFIX = "custom:"
+
+    fun byId(id: String): IngredientChoice? = BY_ID[id] ?: customItems.firstOrNull { it.id == id }
+
+    fun allItems(): List<IngredientChoice> = ALL + customItems
+
+    fun byCategory(): Map<ChoiceCategory, List<IngredientChoice>> =
+        allItems().groupBy { it.category }.toSortedMap(compareBy { it.ordinal })
+
+    /** The catalog item whose name or keywords match [query] best, if any. */
+    fun findByName(query: String): IngredientChoice? {
+        val f = fold(query)
+        if (f.isBlank()) return null
+        return allItems().firstOrNull { fold(it.nameAr) == f }
+            ?: satisfyingChoices(query).firstNotNullOfOrNull { byId(it) }
+                ?.takeIf { it.group == null || fold(it.nameAr) == f }
+    }
+
+    /** A new custom item for something the catalog does not know. */
+    fun customItem(nameAr: String, keywords: List<String> = emptyList(), sectionAr: String = ""): IngredientChoice {
+        val folded = fold(nameAr)
+        return IngredientChoice(
+            id = CUSTOM_PREFIX + folded.replace(' ', '_'),
+            nameAr = nameAr.trim(),
+            category = ChoiceCategory.CUSTOM,
+            keywords = (listOf(nameAr) + keywords).map { it.trim() }.filter { it.isNotBlank() }.distinct(),
+            sectionAr = sectionAr.trim()
+        )
+    }
 
     /** Water never needs to be picked. */
     private val ALWAYS_AVAILABLE = listOf("ماء", "مياه", "water", "ثلج", "ice")
@@ -207,6 +281,15 @@ object IngredientCatalog {
         // Broth/stock first: "مرق دجاج" is broth, not chicken.
         if (BY_ID.getValue("broth").keywords.any { containsPhrase(f, it) }) return setOf("broth")
 
+        val flat = bestFlatMatches(f)
+        // Frozen/ready-made products before the protein groups: "برقر دجاج" or "كفتة مجمدة"
+        // is a packet from the freezer, not raw chicken or minced meat.
+        if (flat.isNotEmpty() && flat.all { byId(it)?.category == ChoiceCategory.FROZEN }) {
+            val top = flat.toMutableSet()
+            if ("frozen_fries" in top) top += "potato"
+            return top
+        }
+
         for ((group, words) in GROUP_WORDS) {
             if (words.none { containsPhrase(f, it) }) continue
             // "ديك رومي" contains no chicken word, so it does not land here.
@@ -215,14 +298,8 @@ object IngredientCatalog {
             return named.ifEmpty { cuts }.map { it.id }.toSet()
         }
 
-        // Longest keyword wins, so "زيت زيتون" beats "زيت" and "عدس احمر" beats "عدس".
-        val hits = ALL.filter { it.group == null }
-            .mapNotNull { item ->
-                item.keywords.filter { containsPhrase(f, it) }.maxOfOrNull { foldedKeyword(it).length }?.let { item to it }
-            }
-        if (hits.isEmpty()) return emptySet()
-        val best = hits.maxOf { it.second }
-        val top = hits.filter { it.second == best }.map { it.first.id }.toMutableSet()
+        if (flat.isEmpty()) return emptySet()
+        val top = LinkedHashSet(flat)
         // A recipe asking for any rice / oil / lentils accepts the specific kinds too.
         if ("rice" in top) top += setOf("rice_basmati", "rice_egyptian")
         if ("oil" in top) top += "olive_oil"
@@ -231,7 +308,24 @@ object IngredientCatalog {
         if ("rice_basmati" in top || "rice_egyptian" in top) top += "rice"
         if ("lentils_red" in top) top += "lentils"
         if ("tomato" in top) top += "crushed_tomato"
+        // Plain "خبز" is happy with any bread in the house.
+        if ("bread_arabic" in top && fold(ingredientName).split(' ').size == 1) {
+            top += setOf("toast", "burger_buns", "samoli", "tortilla")
+        }
+        if ("potato" in top && (containsPhrase(f, "مقليه") || containsPhrase(f, "مقلي"))) top += "frozen_fries"
         return top
+    }
+
+    /** Items without a protein group whose longest keyword appears in [folded]; ties are all kept. */
+    private fun bestFlatMatches(folded: String): List<String> {
+        // Longest keyword wins, so "زيت زيتون" beats "زيت" and "عدس احمر" beats "عدس".
+        val hits = allItems().filter { it.group == null }
+            .mapNotNull { item ->
+                item.keywords.filter { containsPhrase(folded, it) }.maxOfOrNull { foldedKeyword(it).length }?.let { item to it }
+            }
+        if (hits.isEmpty()) return emptyList()
+        val best = hits.maxOf { it.second }
+        return hits.filter { it.second == best }.map { it.first.id }
     }
 
     /** What a pantry item that just says "دجاج" / "لحم" / "سمك" most likely is. */
@@ -244,10 +338,10 @@ object IngredientCatalog {
     fun choicesForPantryItem(item: PantryItemEntity): Set<String> {
         val all = satisfyingChoices(item.nameAr)
         if (all.size <= 1) return all
-        val group = all.firstNotNullOfOrNull { BY_ID[it]?.group }
+        val group = all.firstNotNullOfOrNull { byId(it)?.group }
         if (group != null) {
             val f = fold(item.nameAr)
-            val named = all.filter { id -> BY_ID[id]?.cutWords?.any { containsPhrase(f, it) } == true }
+            val named = all.filter { id -> byId(id)?.cutWords?.any { containsPhrase(f, it) } == true }
             return named.ifEmpty { listOfNotNull(DEFAULT_CUT[group]) }.toSet()
         }
         // e.g. "ارز" also accepts the specific kinds for recipes, but the stock itself is plain rice.
@@ -311,6 +405,6 @@ object CookNowMatcher {
         val options = IngredientCatalog.satisfyingChoices(ing.nameAr)
         if (options.isEmpty()) return false
         if (options.any { it in have }) return true
-        return assumeStaples && options.all { IngredientCatalog.BY_ID[it]?.isStaple == true }
+        return assumeStaples && options.all { IngredientCatalog.byId(it)?.isStaple == true }
     }
 }

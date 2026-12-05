@@ -5,6 +5,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Restaurant
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,35 +25,37 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
-import com.example.domain.IngredientCatalog
+import com.example.data.media.RecipeImageStore
 import kotlin.math.abs
 
 /**
- * The dish photo, or a warm illustrated placeholder (an emoji that fits the dish on a soft
- * gradient) while it loads or when there is no photo.
+ * The dish photo (a saved file or a web address, cached by Coil). While it loads, or when the
+ * dish has no photo, a calm neutral card with a plate icon is shown instead.
  */
 @Composable
 fun DishImage(
     imageUri: String,
     titleAr: String,
-    ingredientNames: List<String>,
     modifier: Modifier = Modifier,
     showTitleOnPlaceholder: Boolean = false
 ) {
+    val usable = imageUri.isNotBlank() && !RecipeImageStore.isNoPhoto(imageUri)
     var failed by remember(imageUri) { mutableStateOf(false) }
     var loaded by remember(imageUri) { mutableStateOf(false) }
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        if (imageUri.isBlank() || failed || !loaded) {
-            DishPlaceholder(titleAr, ingredientNames, showTitleOnPlaceholder, Modifier.fillMaxSize())
+        if (!usable || failed || !loaded) {
+            DishPlaceholder(titleAr, showTitleOnPlaceholder, Modifier.fillMaxSize())
         }
-        if (imageUri.isNotBlank() && !failed) {
+        if (usable && !failed) {
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
                     .data(imageUri)
                     .crossfade(true)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
                     .build(),
                 contentDescription = "صورة $titleAr",
                 contentScale = ContentScale.Crop,
@@ -64,18 +70,21 @@ fun DishImage(
 @Composable
 private fun DishPlaceholder(
     titleAr: String,
-    ingredientNames: List<String>,
     showTitle: Boolean,
     modifier: Modifier
 ) {
-    val emoji = remember(titleAr, ingredientNames) { dishEmoji(titleAr, ingredientNames) }
     val colors = remember(titleAr) { PLACEHOLDER_GRADIENTS[abs(titleAr.hashCode()) % PLACEHOLDER_GRADIENTS.size] }
     Box(
         modifier = modifier.background(Brush.linearGradient(colors)),
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(text = emoji, fontSize = 44.sp)
+            Icon(
+                imageVector = Icons.Outlined.Restaurant,
+                contentDescription = null,
+                tint = Color(0x998A6A55),
+                modifier = Modifier.size(36.dp)
+            )
             if (showTitle && titleAr.isNotBlank()) {
                 Text(
                     text = titleAr,
@@ -84,7 +93,7 @@ private fun DishPlaceholder(
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 16.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                 )
             }
         }
@@ -92,37 +101,9 @@ private fun DishPlaceholder(
 }
 
 private val PLACEHOLDER_GRADIENTS = listOf(
-    listOf(Color(0xFFFFE8D2), Color(0xFFFFC9A3)),
-    listOf(Color(0xFFE6F2DF), Color(0xFFC3E0B5)),
-    listOf(Color(0xFFFFF1C9), Color(0xFFFFD98A)),
-    listOf(Color(0xFFF8E1E1), Color(0xFFEFC0B8)),
-    listOf(Color(0xFFE3EEF7), Color(0xFFBFD7EA))
+    listOf(Color(0xFFF6EDE4), Color(0xFFEBDCCD)),
+    listOf(Color(0xFFEEF1EA), Color(0xFFDDE4D6)),
+    listOf(Color(0xFFF5F0E3), Color(0xFFE8DFC9)),
+    listOf(Color(0xFFF3E9E7), Color(0xFFE5D5D1)),
+    listOf(Color(0xFFEAEFF3), Color(0xFFD8E1E8))
 )
-
-private val EMOJI_RULES: List<Pair<List<String>, String>> = listOf(
-    listOf("كيك", "حلى", "حلا", "كعك", "بسبوسه", "كنافه", "حلويات", "بودينغ", "تشيز كيك", "بسكويت") to "🍰",
-    listOf("بيتزا") to "🍕",
-    listOf("برجر", "برغر") to "🍔",
-    listOf("شوربه", "حساء") to "🍲",
-    listOf("سلطه", "فتوش", "تبوله") to "🥗",
-    listOf("معكرونه", "مكرونه", "باستا", "سباغيتي") to "🍝",
-    listOf("نودلز", "رامن") to "🍜",
-    listOf("سمك", "روبيان", "جمبري", "تونه", "سلمون") to "🐟",
-    listOf("بيض", "شكشوكه", "عجه", "اومليت") to "🍳",
-    listOf("اجنحه", "دجاج", "فراخ") to "🍗",
-    listOf("لحم", "كفته", "كباب", "ستيك") to "🥩",
-    listOf("ارز", "رز", "كبسه", "مندي", "برياني", "مقلوبه") to "🍚",
-    listOf("خبز", "فطائر", "معجنات", "مناقيش") to "🥙",
-    listOf("حمص", "فول", "فلافل", "عدس") to "🧆"
-)
-
-/** Picks an emoji from the title first, then from the ingredients. */
-fun dishEmoji(titleAr: String, ingredientNames: List<String>): String {
-    val title = " ${IngredientCatalog.fold(titleAr)} "
-    EMOJI_RULES.firstOrNull { (words, _) -> words.any { title.contains(" $it ") || title.contains(" $it") } }
-        ?.let { return it.second }
-    val ingredients = " " + ingredientNames.joinToString(" ") { IngredientCatalog.fold(it) } + " "
-    EMOJI_RULES.firstOrNull { (words, _) -> words.any { ingredients.contains(" $it ") } }
-        ?.let { return it.second }
-    return "🍽️"
-}

@@ -22,6 +22,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AssistChip
+import com.example.domain.TasteProfiler
+import com.example.domain.TasteProfile
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
@@ -100,6 +104,9 @@ fun SettingsScreen(
     onCancelUpdateDownload: () -> Unit,
     onInstallUpdate: (ReleaseInfo) -> Unit,
     onOpenInstallPermission: () -> Unit,
+    tasteProfile: TasteProfile = TasteProfile(),
+    onToggleAvoided: (String) -> Unit = {},
+    onResetTaste: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -348,6 +355,12 @@ fun SettingsScreen(
             }
 
             item {
+                SectionCard(title = "ملف ذائقتك") {
+                    TasteProfileSection(tasteProfile, onToggleAvoided, onResetTaste)
+                }
+            }
+
+            item {
                 SectionCard(title = "النسخ الاحتياطي والاستعادة") {
                     Text(
                         text = "احفظ نسخة كاملة من وصفاتك ومخزون المطبخ وقائمة المقاضي في ملف JSON أو استعدها في أي وقت.",
@@ -563,6 +576,79 @@ private fun ReleaseCard(release: ReleaseInfo, actions: @Composable () -> Unit) {
             }
             actions()
         }
+    }
+}
+
+/** What the app has learned about the user's taste, on this device only. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TasteProfileSection(
+    profile: TasteProfile,
+    onToggleAvoided: (String) -> Unit,
+    onResetTaste: () -> Unit
+) {
+    Text(
+        text = "يتعلم التطبيق ذوقك محلياً على جهازك من الوصفات التي تفتحها وتقرؤها وتحفظها وتستوردها وتطبخها، " +
+            "والمكونات التي تختارها أو تتجنبها، ويستخدمه لترتيب (مختارة لك) وتوجيه الاقتراحات والشيف.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    val liked = TasteProfiler.topLiked(profile, 10)
+    if (liked.isEmpty()) {
+        Text(
+            "لم يتعلم التطبيق ذوقك بعد. افتح بعض الوصفات واحفظ ما يعجبك.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+    } else {
+        Text("تحب أطباقاً فيها:", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            liked.forEach { name ->
+                Surface(shape = RoundedCornerShape(12.dp), color = HalalBadgeBg) {
+                    Text(
+                        name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = HalalBadgeGreen,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+    profile.preferredDifficulty?.let { d ->
+        Text(
+            text = "مستوى الصعوبة المفضل: " + when {
+                d <= 3.5 -> "سهل وسريع"
+                d <= 6.5 -> "متوسط"
+                else -> "متقن وصعب"
+            },
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
+    if (profile.avoided.isNotEmpty()) {
+        Text("تتجنب (اضغط للإزالة):", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            profile.avoided.forEach { id ->
+                AssistChip(
+                    onClick = { onToggleAvoided(id) },
+                    label = { Text(TasteProfiler.displayName(id)) },
+                    trailingIcon = { Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                )
+            }
+        }
+    } else {
+        Text(
+            "لتحديد مكونات لا تريدها أبداً: (وش أطبخ؟) ثم (أتجنبه).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+    Text(
+        "عدد التفاعلات المسجلة: ${profile.eventCount}",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    OutlinedButton(onClick = onResetTaste, enabled = profile.eventCount > 0 || profile.avoided.isNotEmpty()) {
+        Text("مسح ملف الذائقة")
     }
 }
 

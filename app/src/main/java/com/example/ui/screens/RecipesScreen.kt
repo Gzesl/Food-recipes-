@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -110,8 +113,9 @@ fun RecipesScreen(
     savedSuggestionKeys: Set<String>,
     onSaveSuggestion: (Long) -> Unit,
     suggestionState: SuggestionUiState,
-    onGenerateSuggestions: () -> Unit,
+    onGenerateSuggestions: (String) -> Unit,
     onOpenCookNow: () -> Unit,
+    forYouRecipes: List<RecipeDisplayModel> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -167,6 +171,11 @@ fun RecipesScreen(
                             onGenerate = onGenerateSuggestions,
                             onOpenCookNow = onOpenCookNow
                         )
+                    }
+                    if (forYouRecipes.isNotEmpty() && searchQuery.isBlank()) {
+                        item {
+                            ForYouRow(recipes = forYouRecipes, onRecipeClick = onRecipeClick)
+                        }
                     }
                 }
 
@@ -429,7 +438,6 @@ private fun RecipeCardItem(
         DishImage(
             imageUri = recipe.thumbnailUri,
             titleAr = recipe.titleAr,
-            ingredientNames = item.data.ingredients.map { it.nameAr },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(150.dp)
@@ -581,7 +589,7 @@ private fun RecipeCardItem(
             if (recipe.isSuggested) {
                 if (isSavedToMine) {
                     Text(
-                        text = "✓ محفوظة في وصفاتي",
+                        text = "محفوظة في وصفاتي",
                         style = MaterialTheme.typography.labelMedium,
                         color = HalalBadgeGreen
                     )
@@ -637,12 +645,55 @@ private fun SectionTabs(
     }
 }
 
+/** "مختارة لك": suggestions that fit the taste the app has learned on this device. */
+@Composable
+private fun ForYouRow(recipes: List<RecipeDisplayModel>, onRecipeClick: (Long) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.testTag("for_you_row")) {
+        Text("مختارة لك", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            "حسب ما تفتحه وتحفظه وتطبخه في التطبيق",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(recipes, key = { "fy_${it.data.recipe.id}" }) { item ->
+                val r = item.data.recipe
+                ElevatedCard(
+                    onClick = { onRecipeClick(r.id) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.width(170.dp)
+                ) {
+                    DishImage(
+                        imageUri = r.thumbnailUri,
+                        titleAr = r.titleAr,
+                        modifier = Modifier.fillMaxWidth().height(100.dp)
+                    )
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            r.titleAr,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${r.difficultyLabelAr} · ${r.totalTimeMinutes} دقيقة",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SuggestionsIntro(
     state: SuggestionUiState,
-    onGenerate: () -> Unit,
+    onGenerate: (String) -> Unit,
     onOpenCookNow: () -> Unit
 ) {
+    var request by rememberSaveable { mutableStateOf("") }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -653,28 +704,43 @@ private fun SuggestionsIntro(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "وصفات يقترحها التطبيق، منفصلة عن وصفاتك. احفظ ما يعجبك في (وصفاتي).",
+                text = "وصفات يقترحها التطبيق، منفصلة عن وصفاتك. احفظ ما يعجبك في (وصفاتي). " +
+                    "اطلب أي مطبخ أو فكرة وتُضاف وصفات جديدة فوراً بدون تحديث التطبيق.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(
-                    onClick = onGenerate,
-                    enabled = state !is SuggestionUiState.Generating,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.testTag("generate_suggestions_button")
-                ) {
-                    if (state is SuggestionUiState.Generating) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("جاري الاقتراح…")
-                    } else {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("اقترح وصفات بمكوناتي")
-                    }
+            OutlinedTextField(
+                value = request,
+                onValueChange = { request = it },
+                placeholder = { Text("مثال: أكلات هندية بالدجاج، حلى بدون فرن، عشاء خفيف…") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("generate_request_field")
+            )
+            Button(
+                onClick = { onGenerate(request.trim()) },
+                enabled = state !is SuggestionUiState.Generating,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("generate_suggestions_button")
+            ) {
+                if (state is SuggestionUiState.Generating) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("جاري التوليد…")
+                } else {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("توليد وصفات جديدة بالذكاء الاصطناعي")
                 }
-                OutlinedButton(onClick = onOpenCookNow, shape = RoundedCornerShape(12.dp)) {
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { onGenerate("") },
+                    enabled = state !is SuggestionUiState.Generating
+                ) {
+                    Text("اقترح بمكوناتي")
+                }
+                TextButton(onClick = onOpenCookNow) {
                     Text("اختيار المكونات")
                 }
             }

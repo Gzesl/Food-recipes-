@@ -21,7 +21,15 @@ import com.example.data.local.PantryStatus
 import com.example.domain.CookNowMatch
 import com.example.domain.CookNowMatcher
 import com.example.domain.CookNowResult
+import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientCatalog
+import com.example.domain.IngredientChoice
+import com.example.domain.TasteEvent
+import com.example.domain.TasteProfile
+import com.example.domain.TasteProfiler
+import com.example.data.network.CartSection
+import com.example.data.network.ChefTurn
+import com.example.data.network.ExtractedRecipeResult
 import com.example.domain.RecipePantryMatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +44,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -116,6 +125,29 @@ sealed interface ApiTestUiState {
     data object Testing : ApiTestUiState
     data class Success(val message: String) : ApiTestUiState
     data class Error(val message: String) : ApiTestUiState
+}
+
+/** A recipe the chef wrote in the chat; [savedId] is set once it is saved in "وصفاتي". */
+data class ChefRecipe(
+    val result: ExtractedRecipeResult,
+    val photoUrl: String? = null,
+    val savedId: Long? = null
+)
+
+data class ChefMessage(
+    val id: Long,
+    val fromUser: Boolean,
+    val text: String,
+    val recipes: List<ChefRecipe> = emptyList(),
+    val cart: List<CartSection> = emptyList(),
+    val cartAdded: Boolean = false
+) {
+    /** What the model sees of this message in later turns. */
+    fun historyText(): String = buildString {
+        append(text)
+        if (recipes.isNotEmpty()) append("\n(الوصفات المقترحة: ${recipes.joinToString("، ") { it.result.recipe.titleAr }})")
+        if (cart.isNotEmpty()) append("\n(عربة تسوق من ${cart.sumOf { it.items.size }} صنف في ${cart.size} أقسام)")
+    }
 }
 
 data class PendingSharePayload(
@@ -280,7 +312,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val id = repository.saveSuggestionToMyRecipes(suggestionId)
-                _snackbarEvents.tryEmit("تم حفظ الوصفة في (وصفاتي) ✓")
+                repository.recordTaste(TasteEvent.SAVED, suggestionId)
+                _snackbarEvents.tryEmit("تم حفظ الوصفة في (وصفاتي)")
                 onSaved(id)
             } catch (e: CancellationException) {
                 throw e
@@ -290,18 +323,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Asks Gemini for new suggestions based on the picked ingredients and pantry stock. */
-    fun generateSuggestions() {
+    /**
+     * Asks Gemini for new suggestions: from a free-form [request] (any cuisine or idea) and/or the
+     * picked ingredients and pantry stock. New recipes arrive without an app update.
+     */
+    fun generateSuggestions(request: String = "") {
         if (_suggestionState.value is SuggestionUiState.Generating) return
         viewModelScope.launch {
             _suggestionState.value = SuggestionUiState.Generating
             try {
-                val names = availableIngredientNames()
-                val added = repository.generateSuggestions(names)
+                val names = if (request.isBlank()) availableIngredientNames() else availableIngredientNames().take(30)
+                val added = repository.generateSuggestions(names, request.trim(), count = if (request.isBlank()) 4 else 5)
                 _suggestionState.value = SuggestionUiState.Idle
                 _recipeSection.value = RecipeSection.SUGGESTED
                 _snackbarEvents.tryEmit(
-                    if (added > 0) "أضيفت $added وصفات إلى (وصفات مقترحة)" else "لم تُضف وصفات جديدة، جرّب مكونات أخرى."
+                    if (added > 0) "أضيفت $added وصفات جديدة إلى (وصفات مقترحة)" else "لم تُضف وصفات جديدة، جرّب طلباً أو مكونات أخرى."
                 )
             } catch (e: CancellationException) {
                 _suggestionState.value = SuggestionUiState.Idle
@@ -317,7 +353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun availableIngredientNames(): List<String> {
-        val picked = cookNowSelection.value.mapNotNull { IngredientCatalog.BY_ID[it]?.nameAr }
+        val picked = cookNowSelection.value.mapNotNull { IngredientCatalog.byId(it)?.nameAr }
         val stock = pantryItems.value.filter { it.status != PantryStatus.OUT }.map { it.nameAr }
         return (picked + stock).distinct()
     }
@@ -345,7 +381,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Catalog items that are ticked because they are in the pantry. */
     val pantryChoiceIds: StateFlow<Set<String>> by lazy {
-        pantryItems
+        combine(pantryItems, customCatalogItems) { items, _ -> items }
             .map { items ->
                 items.filter { it.status != PantryStatus.OUT && it.quantity > 0.001 }
                     .flatMap { IngredientCatalog.choicesForPantryItem(it) }
@@ -355,16 +391,255 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val cookNowResult: StateFlow<CookNowResult> by lazy {
-        combine(allRecipes, cookNowSelection, pantryItems, cookNowAssumeStaples) { recipes, selected, pantry, staples ->
-            CookNowMatcher.match(recipes.map { it.data }, selected, pantry, staples)
+        combine(
+            combine(allRecipes, tasteProfile) { recipes, profile ->
+                // Recipes with an ingredient the user avoids never show up here.
+                recipes.map { it.data }.filterNot { TasteProfiler.usesAvoided(profile, it) }
+            },
+            cookNowSelection, pantryItems, cookNowAssumeStaples, customCatalogItems
+        ) { recipes, selected, pantry, staples, _ ->
+            CookNowMatcher.match(recipes, selected, pantry, staples)
         }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CookNowResult(emptyList(), emptyList()))
     }
 
     fun toggleCookNowChoice(id: String) {
-        val next = cookNowSelection.value.let { if (id in it) it - id else it + id }
-        viewModelScope.launch { repository.settingsStore.saveCookNowSelection(next) }
+        val adding = id !in cookNowSelection.value
+        val next = cookNowSelection.value.let { if (adding) it + id else it - id }
+        viewModelScope.launch {
+            repository.settingsStore.saveCookNowSelection(next)
+            if (adding) repository.settingsStore.updateTasteProfile { TasteProfiler.recordIngredientChoice(it, id) }
+        }
+    }
+
+    /** Items the user added to the picker; also feeds the catalog used for matching. */
+    val customCatalogItems: StateFlow<List<IngredientChoice>> = repository.settingsStore.customCatalogItems
+        .onEach { IngredientCatalog.setCustomItems(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _catalogLookupBusy = MutableStateFlow(false)
+    val catalogLookupBusy: StateFlow<Boolean> = _catalogLookupBusy.asStateFlow()
+
+    /**
+     * Adds any ingredient or store item that is not in the list. With [askAi] Gemini names it
+     * properly, files it under a store section and checks it is Halal; otherwise it is added as
+     * typed. Either way it is ticked right away.
+     */
+    fun addCustomIngredient(query: String, askAi: Boolean) {
+        val name = query.trim()
+        if (name.isBlank()) return
+        IngredientCatalog.findByName(name)?.let { existing ->
+            if (existing.id !in cookNowSelection.value) toggleCookNowChoice(existing.id)
+            _snackbarEvents.tryEmit("(${existing.nameAr}) موجود في القائمة وتم اختياره")
+            return
+        }
+        if (HalalSanitizer.isExplicitlyNonHalal(name)) {
+            _snackbarEvents.tryEmit("هذا الصنف غير حلال ولا يمكن إضافته.")
+            return
+        }
+        if (askAi && _catalogLookupBusy.value) return
+        viewModelScope.launch {
+            try {
+                val item = if (askAi) {
+                    _catalogLookupBusy.value = true
+                    val found = repository.lookupGroceryItem(name)
+                    if (!found.isHalal) {
+                        _snackbarEvents.tryEmit("(${found.nameAr}) غير حلال ولا يمكن إضافته.")
+                        return@launch
+                    }
+                    IngredientCatalog.findByName(found.nameAr)
+                        ?: IngredientCatalog.customItem(found.nameAr, found.keywords + name, found.sectionAr)
+                } else {
+                    IngredientCatalog.customItem(name)
+                }
+                if (item.category == com.example.domain.ChoiceCategory.CUSTOM) {
+                    repository.settingsStore.addCustomCatalogItem(item)
+                    IngredientCatalog.setCustomItems(IngredientCatalog.customItems + item)
+                }
+                if (item.id !in cookNowSelection.value) toggleCookNowChoice(item.id)
+                _snackbarEvents.tryEmit(
+                    if (item.sectionAr.isNotBlank()) "أضيف (${item.nameAr}) ضمن ${item.sectionAr}" else "أضيف (${item.nameAr}) إلى قائمتك"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر التعرف على الصنف.")
+            } finally {
+                _catalogLookupBusy.value = false
+            }
+        }
+    }
+
+    fun removeCustomIngredient(id: String) {
+        viewModelScope.launch {
+            repository.settingsStore.removeCustomCatalogItem(id)
+            if (id in cookNowSelection.value) repository.settingsStore.saveCookNowSelection(cookNowSelection.value - id)
+        }
+    }
+
+    // ---- "ملف ذائقتك" ----
+
+    val tasteProfile: StateFlow<TasteProfile> = repository.settingsStore.tasteProfile
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TasteProfile())
+
+    /** Suggested recipes that fit the user's taste best ("مختارة لك"). */
+    val forYouRecipes: StateFlow<List<RecipeDisplayModel>> by lazy {
+        combine(allRecipes, tasteProfile, savedSuggestionKeys) { list, profile, savedKeys ->
+            val candidates = list.filter { it.data.recipe.isSuggested && repository.savedCopyKey(it.data.recipe) !in savedKeys }
+            val picked = TasteProfiler.forYou(profile, candidates.map { it.data }, limit = 8).map { it.recipe.id }
+            val byId = candidates.associateBy { it.data.recipe.id }
+            picked.mapNotNull { byId[it] }
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+
+    fun toggleAvoidedIngredient(id: String) {
+        viewModelScope.launch {
+            repository.settingsStore.updateTasteProfile { TasteProfiler.toggleAvoided(it, id) }
+            // An avoided ingredient is not something the user has to cook with.
+            if (id in cookNowSelection.value) repository.settingsStore.saveCookNowSelection(cookNowSelection.value - id)
+        }
+    }
+
+    fun resetTasteProfile() {
+        viewModelScope.launch {
+            repository.settingsStore.resetTasteProfile()
+            _snackbarEvents.tryEmit("تم مسح ملف ذائقتك")
+        }
+    }
+
+    private val openedThisSession = mutableSetOf<Long>()
+
+    /** The user opened a recipe (counted once per app session). */
+    fun onRecipeOpened(recipeId: Long) {
+        if (!openedThisSession.add(recipeId)) return
+        viewModelScope.launch { repository.recordTaste(TasteEvent.OPENED, recipeId) }
+    }
+
+    private val readThisSession = mutableSetOf<Long>()
+
+    /** The user stayed on a recipe long enough to read it all. */
+    fun onRecipeReadFully(recipeId: Long) {
+        if (!readThisSession.add(recipeId)) return
+        viewModelScope.launch { repository.recordTaste(TasteEvent.READ_FULL, recipeId) }
+    }
+
+    // ---- AI chef ("الشيف") ----
+
+    private val _chefMessages = MutableStateFlow<List<ChefMessage>>(emptyList())
+    val chefMessages: StateFlow<List<ChefMessage>> = _chefMessages.asStateFlow()
+
+    private val _chefBusy = MutableStateFlow(false)
+    val chefBusy: StateFlow<Boolean> = _chefBusy.asStateFlow()
+
+    private val _chefError = MutableStateFlow<String?>(null)
+    val chefError: StateFlow<String?> = _chefError.asStateFlow()
+
+    private var chefJob: Job? = null
+    private var nextChefId = 1L
+    private var lastChefRequest: String = ""
+
+    fun sendChefMessage(text: String) {
+        val message = text.trim()
+        if (message.isBlank() || _chefBusy.value) return
+        val history = _chefMessages.value.map { ChefTurn(it.fromUser, it.historyText()) }
+        _chefMessages.value = _chefMessages.value + ChefMessage(id = nextChefId++, fromUser = true, text = message)
+        lastChefRequest = message
+        _chefError.value = null
+        _chefBusy.value = true
+        chefJob = viewModelScope.launch {
+            try {
+                val reply = repository.chefReply(history, message)
+                val msgId = nextChefId++
+                _chefMessages.value = _chefMessages.value + ChefMessage(
+                    id = msgId,
+                    fromUser = false,
+                    text = reply.reply,
+                    recipes = reply.recipes.map { ChefRecipe(it) },
+                    cart = reply.cart
+                )
+                // Real photos for the recipes, loaded after the answer is shown.
+                reply.recipes.forEachIndexed { index, r ->
+                    launch {
+                        val url = repository.findDishPhotoUrl(
+                            r.recipe.dishNameEn, r.recipe.titleAr, r.ingredients.map { it.nameAr }
+                        ) ?: return@launch
+                        updateChefRecipe(msgId, index) { it.copy(photoUrl = url) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _chefError.value = e.localizedMessage ?: "تعذر الوصول إلى الشيف الآن."
+            } finally {
+                _chefBusy.value = false
+            }
+        }
+    }
+
+    /** Sends the last request again after an error. */
+    fun retryChef() {
+        val last = _chefMessages.value.lastOrNull()
+        if (last == null || !last.fromUser || _chefBusy.value) return
+        _chefMessages.value = _chefMessages.value.dropLast(1)
+        sendChefMessage(last.text)
+    }
+
+    fun stopChef() {
+        chefJob?.cancel()
+        chefJob = null
+        _chefBusy.value = false
+    }
+
+    fun clearChat() {
+        stopChef()
+        _chefMessages.value = emptyList()
+        _chefError.value = null
+    }
+
+    private fun updateChefRecipe(messageId: Long, index: Int, change: (ChefRecipe) -> ChefRecipe) {
+        _chefMessages.value = _chefMessages.value.map { m ->
+            if (m.id != messageId) m
+            else m.copy(recipes = m.recipes.mapIndexed { i, r -> if (i == index) change(r) else r })
+        }
+    }
+
+    /** Saves a chef recipe in "وصفاتي"; with [addMissing] its missing ingredients go to the shopping list too. */
+    fun saveChefRecipe(messageId: Long, index: Int, addMissing: Boolean, onSaved: (Long) -> Unit = {}) {
+        val recipe = _chefMessages.value.firstOrNull { it.id == messageId }?.recipes?.getOrNull(index) ?: return
+        viewModelScope.launch {
+            try {
+                val id = recipe.savedId ?: repository.saveChefRecipe(recipe.result, recipe.photoUrl)
+                updateChefRecipe(messageId, index) { it.copy(savedId = id) }
+                if (addMissing) {
+                    val added = repository.addRecipeMissingToShopping(id)
+                    _snackbarEvents.tryEmit(
+                        if (added > 0) "حُفظت الوصفة وأضيف $added مكون ناقص إلى قائمة المقاضي"
+                        else "حُفظت الوصفة، وكل مكوناتها متوفرة في مخزونك"
+                    )
+                } else {
+                    _snackbarEvents.tryEmit("تم حفظ (${recipe.result.recipe.titleAr}) في وصفاتي")
+                }
+                onSaved(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر حفظ الوصفة.")
+            }
+        }
+    }
+
+    /** Adds the chef's full supermarket cart to the shopping list, grouped by store section. */
+    fun addChefCartToShopping(messageId: Long) {
+        val message = _chefMessages.value.firstOrNull { it.id == messageId } ?: return
+        if (message.cartAdded) return
+        viewModelScope.launch {
+            val added = repository.addCartToShopping(message.cart)
+            _chefMessages.value = _chefMessages.value.map { if (it.id == messageId) it.copy(cartAdded = true) else it }
+            _snackbarEvents.tryEmit("أضيف $added صنف إلى قائمة المقاضي حسب أقسام السوبرماركت")
+        }
     }
 
     fun clearCookNowSelection() {
@@ -419,10 +694,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _extractionState.value = ExtractionUiState.Extracting(step.message, step.fraction)
                     }
                 }
+                repository.recordTaste(TasteEvent.IMPORTED, id)
                 val savedTitle = allRecipes.value.firstOrNull { it.data.recipe.id == id }?.data?.recipe?.titleAr
                     ?: "الوصفة الجديدة"
                 _extractionState.value = ExtractionUiState.Success(id, savedTitle)
-                _snackbarEvents.tryEmit("تم حفظ الوصفة وترتيبها حسب السهولة ✓")
+                _snackbarEvents.tryEmit("تم حفظ الوصفة وترتيبها حسب السهولة")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -586,6 +862,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRecipe(recipeId: Long) {
         viewModelScope.launch {
+            if (allRecipes.value.firstOrNull { it.data.recipe.id == recipeId }?.data?.recipe?.isSuggested == true) {
+                repository.recordTaste(TasteEvent.DISMISSED, recipeId)
+            }
             repository.deleteRecipe(recipeId)
             _snackbarEvents.tryEmit("تم حذف الوصفة")
         }
@@ -630,7 +909,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = !item.isPurchased
             repository.markShoppingItemPurchased(item, next)
             if (next) {
-                _snackbarEvents.tryEmit("تم الشراء وأضيف (${item.nameAr}) لمخزون المطبخ ✓")
+                _snackbarEvents.tryEmit("تم الشراء وأضيف (${item.nameAr}) لمخزون المطبخ")
             }
         }
     }
@@ -649,6 +928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun markRecipeAsCooked(recipeId: Long) {
         viewModelScope.launch {
             val summary = repository.markRecipeAsCooked(recipeId)
+            repository.recordTaste(TasteEvent.COOKED, recipeId)
             if (summary != null) {
                 val msg = if (summary.deductedCount > 0) {
                     "تم الطبخ! خُصمت كميات ${summary.deductedCount} مكونات من مخزون المطبخ."
