@@ -5,10 +5,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 
@@ -51,9 +56,13 @@ class VideoMediaProcessor(private val context: Context) {
         return MediaInfo(kind, resolvedMime, size)
     }
 
-    /** Small videos/audio are sent inline; returns null when the file is too large for that. */
+    /**
+     * Short clips are sent inline as they are; returns null when the file is too large.
+     * Videos use a lower limit because splitting them into sound + frames is much smaller.
+     */
     fun encodeInlineIfSmall(uri: Uri, info: MediaInfo): MediaAttachment? = try {
-        if (info.sizeBytes in 1..MAX_INLINE_VIDEO_BYTES) {
+        val limit = if (info.kind == MediaKind.VIDEO) MAX_INLINE_WHOLE_VIDEO_BYTES else MAX_INLINE_VIDEO_BYTES
+        if (info.sizeBytes in 1..limit) {
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let {
                 MediaAttachment(
                     mimeType = info.mimeType,
@@ -86,7 +95,17 @@ class VideoMediaProcessor(private val context: Context) {
         }
     }
 
-    suspend fun extractVideoKeyframes(uri: Uri, maxFrames: Int = 8): List<MediaAttachment> =
+    /**
+     * Evenly spaced, downscaled frames (no sound) so the model can read on-screen text.
+     * With [maxFrames] = 0 the count follows the clip length: about one frame every
+     * 5 seconds, between 6 and 12 frames.
+     */
+    suspend fun extractVideoKeyframes(
+        uri: Uri,
+        maxFrames: Int = 0,
+        maxDimension: Int = 1024,
+        quality: Int = 78
+    ): List<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val attachments = mutableListOf<MediaAttachment>()
             val retriever = MediaMetadataRetriever()
@@ -95,10 +114,12 @@ class VideoMediaProcessor(private val context: Context) {
                 val durationMs = retriever
                     .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull() ?: 0L
+                val frameCount = if (maxFrames > 0) maxFrames
+                else (durationMs / 5_000L).toInt().coerceIn(6, 12)
 
                 val timestampsUs = if (durationMs > 1000L) {
-                    (0 until maxFrames).map { i ->
-                        val fraction = 0.05 + 0.9 * i / (maxFrames - 1).coerceAtLeast(1)
+                    (0 until frameCount).map { i ->
+                        val fraction = 0.05 + 0.9 * i / (frameCount - 1).coerceAtLeast(1)
                         (durationMs * fraction * 1000.0).toLong()
                     }
                 } else {
@@ -106,14 +127,13 @@ class VideoMediaProcessor(private val context: Context) {
                 }
 
                 timestampsUs.forEachIndexed { idx, timeUs ->
-                    val frame = retriever.getFrameAtTime(
-                        timeUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                    ) ?: if (idx == 0) retriever.frameAtTime else null
+                    currentCoroutineContext().ensureActive()
+                    val frame = grabFrame(retriever, timeUs, maxDimension)
+                        ?: if (idx == 0) retriever.frameAtTime else null
 
                     if (frame != null) {
-                        val resized = scaleBitmap(frame, maxDimension = 1024)
-                        val bytes = compressJpeg(resized, quality = 78)
+                        val resized = scaleBitmap(frame, maxDimension)
+                        val bytes = compressJpeg(resized, quality)
                         if (resized !== frame) resized.recycle()
                         frame.recycle()
                         attachments.add(
@@ -125,6 +145,8 @@ class VideoMediaProcessor(private val context: Context) {
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Keep whatever frames were captured before the failure.
             } finally {
@@ -135,6 +157,29 @@ class VideoMediaProcessor(private val context: Context) {
             }
             attachments
         }
+
+    /** Decodes the frame already scaled down where supported, which is much faster. */
+    private fun grabFrame(retriever: MediaMetadataRetriever, timeUs: Long, maxDimension: Int): Bitmap? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(
+                timeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                maxDimension,
+                maxDimension
+            )
+        } else {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
+
+    /** Reads a small cached file (e.g. an extracted audio track) as an inline attachment. */
+    fun encodeFileInline(file: File, mimeType: String, label: String): MediaAttachment? =
+        if (file.length() in 1..MAX_INLINE_VIDEO_BYTES) {
+            MediaAttachment(
+                mimeType = mimeType,
+                base64Data = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP),
+                label = label
+            )
+        } else null
 
     suspend fun encodeImageUri(uri: Uri): MediaAttachment? = withContext(Dispatchers.IO) {
         try {
@@ -205,7 +250,9 @@ class VideoMediaProcessor(private val context: Context) {
 
     companion object {
         /** Inline request data is limited to ~20 MB after base64 encoding. */
-        private const val MAX_INLINE_VIDEO_BYTES = 8L * 1024 * 1024
+        const val MAX_INLINE_VIDEO_BYTES = 8L * 1024 * 1024
+        /** Whole videos above this size are split into an audio track plus frames. */
+        private const val MAX_INLINE_WHOLE_VIDEO_BYTES = 3L * 1024 * 1024
         private val VIDEO_EXTENSIONS = listOf(".mp4", ".mov", ".mkv", ".webm", ".3gp", ".m4v")
         private val AUDIO_EXTENSIONS = listOf(".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac")
         private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".heic")

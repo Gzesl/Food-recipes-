@@ -35,6 +35,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -173,6 +175,7 @@ fun AddRecipeBottomSheet(
     extractionState: ExtractionUiState,
     onDismiss: () -> Unit,
     onExtract: (String, List<Uri>) -> Unit,
+    onCancelExtraction: () -> Unit,
     onNavigateToSettings: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -199,7 +202,8 @@ fun AddRecipeBottomSheet(
     val isLoading = extractionState is ExtractionUiState.Extracting
 
     ModalBottomSheet(
-        onDismissRequest = { if (!isLoading) onDismiss() },
+        // The sheet can always be closed; a running extraction keeps going in the background.
+        onDismissRequest = onDismiss,
         sheetState = sheetState
     ) {
         Column(
@@ -227,7 +231,7 @@ fun AddRecipeBottomSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                IconButton(onClick = onDismiss, enabled = !isLoading) {
+                IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "إغلاق")
                 }
             }
@@ -355,27 +359,11 @@ fun AddRecipeBottomSheet(
 
             when (extractionState) {
                 is ExtractionUiState.Extracting -> {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.5.dp
-                            )
-                            Text(
-                                text = extractionState.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
+                    ExtractionProgressCard(
+                        state = extractionState,
+                        onCancel = onCancelExtraction,
+                        hint = "يمكنك إغلاق هذه النافذة، وسيستمر التحليل في الخلفية."
+                    )
                 }
                 is ExtractionUiState.Error -> {
                     Surface(
@@ -407,6 +395,64 @@ fun AddRecipeBottomSheet(
                 Text(
                     text = if (isLoading) "جاري التحليل..." else "استخراج وترجمة الوصفة الحلال",
                     style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+/** Current extraction step, with an upload percentage when known and a cancel button. */
+@Composable
+fun ExtractionProgressCard(
+    state: ExtractionUiState.Extracting,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+    hint: String? = null
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.5.dp
+                )
+                Text(
+                    text = state.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onCancel,
+                    modifier = Modifier.testTag("cancel_extract_button")
+                ) {
+                    Text("إلغاء")
+                }
+            }
+            val progress = state.progress
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (hint != null) {
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                 )
             }
         }

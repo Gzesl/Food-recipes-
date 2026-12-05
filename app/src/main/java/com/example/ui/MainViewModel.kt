@@ -51,7 +51,8 @@ enum class RecipeSortMode(val labelAr: String) {
 
 sealed interface ExtractionUiState {
     data object Idle : ExtractionUiState
-    data class Extracting(val message: String) : ExtractionUiState
+    /** [progress] is 0..1 while a file is uploading, null for steps without a known size. */
+    data class Extracting(val message: String, val progress: Float? = null) : ExtractionUiState
     data class Success(val recipeId: Long, val titleAr: String) : ExtractionUiState
     data class Error(val message: String) : ExtractionUiState
 }
@@ -227,22 +228,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _extractionState.value = ExtractionUiState.Idle
     }
 
+    private var extractionJob: Job? = null
+
+    val isExtracting: Boolean get() = extractionJob?.isActive == true
+
     fun extractSingleRecipe(inputTextOrUrl: String, mediaUris: List<Uri>) {
         if (inputTextOrUrl.isBlank() && mediaUris.isEmpty()) {
             _extractionState.value = ExtractionUiState.Error("يرجى إدخال رابط فيديو أو نص الوصفة أو إرفاق ملف.")
             return
         }
-        viewModelScope.launch {
-            _extractionState.value = ExtractionUiState.Extracting(
-                if (mediaUris.isNotEmpty()) {
-                    "جاري تجهيز الفيديو/الصور…"
-                } else {
-                    "جاري جلب بيانات الرابط وقراءة الوصفة بالذكاء الاصطناعي..."
-                }
-            )
+        if (isExtracting) return
+        _extractionState.value = ExtractionUiState.Extracting(
+            if (mediaUris.isNotEmpty()) {
+                "جاري تجهيز الفيديو/الصور…"
+            } else {
+                "جاري جلب بيانات الرابط وقراءة الوصفة بالذكاء الاصطناعي..."
+            }
+        )
+        extractionJob = viewModelScope.launch {
+            val job = coroutineContext[Job]
             try {
-                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris) { message ->
-                    _extractionState.value = ExtractionUiState.Extracting(message)
+                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris) { step ->
+                    // Progress can arrive from upload threads; ignore it once cancelled.
+                    if (job?.isActive == true && extractionJob === job) {
+                        _extractionState.value = ExtractionUiState.Extracting(step.message, step.fraction)
+                    }
                 }
                 val savedTitle = allRecipes.value.firstOrNull { it.data.recipe.id == id }?.data?.recipe?.titleAr
                     ?: "الوصفة الجديدة"
@@ -254,8 +264,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _extractionState.value = ExtractionUiState.Error(
                     e.localizedMessage ?: "حدث خطأ أثناء استخراج الوصفة."
                 )
+            } finally {
+                if (extractionJob === job) extractionJob = null
             }
         }
+    }
+
+    /** Stops the running extraction, including any upload in progress. */
+    fun cancelExtraction() {
+        val job = extractionJob ?: return
+        extractionJob = null
+        job.cancel()
+        _extractionState.value = ExtractionUiState.Idle
+        _snackbarEvents.tryEmit("تم إلغاء استخراج الوصفة")
     }
 
     fun previewTelegramFile(uri: Uri) {

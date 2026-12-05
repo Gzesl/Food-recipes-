@@ -192,6 +192,8 @@ class DomainLogicUnitTest {
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.12"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.1.5", "1.0.3"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.2.7", "1.1.5"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.3.12", "1.2.7"))
+        assertFalse(GitHubUpdater.isNewerVersion("v1.2.30", "1.3.1"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }

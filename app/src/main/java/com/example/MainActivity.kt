@@ -12,6 +12,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
+import com.example.ui.components.ExtractionProgressCard
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Kitchen
@@ -210,6 +214,10 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             viewModel.setPendingShare(null)
             viewModel.resetExtractionState()
             navController.navigate(Routes.recipeDetail(state.recipeId))
+        } else if (state is ExtractionUiState.Error && !showAddSheet) {
+            // Failed while the sheet was closed: report it here instead.
+            viewModel.resetExtractionState()
+            snackbarHostState.showSnackbar(state.message)
         }
     }
 
@@ -302,100 +310,113 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
-        NavHost(
-            navController = navController,
-            startDestination = Routes.RECIPES,
-            modifier = Modifier.padding(innerPadding)
-        ) {
-            composable(Routes.RECIPES) {
-                RecipesScreen(
-                    recipes = recipes,
-                    totalCount = allRecipes.size,
-                    searchQuery = searchQuery,
-                    selectedFilter = selectedFilter,
-                    sortMode = sortMode,
-                    onSearchQueryChange = viewModel::onSearchQueryChanged,
-                    onFilterSelected = viewModel::onFilterSelected,
-                    onSortModeSelected = viewModel::onSortModeSelected,
-                    onRecipeClick = { id -> navController.navigate(Routes.recipeDetail(id)) },
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onOpenAddRecipe = {
-                        viewModel.resetExtractionState()
-                        showAddSheet = true
-                    },
-                    onOpenTelegramImport = {
-                        navController.navigate(Routes.SETTINGS) {
-                            popUpTo(Routes.RECIPES) { saveState = true }
-                            launchSingleTop = true
-                            restoreState = true
+        Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+            // Extraction keeps running when the sheet is closed; show its progress here.
+            val runningExtraction = extractionState as? ExtractionUiState.Extracting
+            if (runningExtraction != null && !showAddSheet) {
+                ExtractionProgressCard(
+                    state = runningExtraction,
+                    onCancel = viewModel::cancelExtraction,
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .clickable { showAddSheet = true }
+                )
+            }
+            NavHost(
+                navController = navController,
+                startDestination = Routes.RECIPES,
+                modifier = Modifier.weight(1f)
+            ) {
+                composable(Routes.RECIPES) {
+                    RecipesScreen(
+                        recipes = recipes,
+                        totalCount = allRecipes.size,
+                        searchQuery = searchQuery,
+                        selectedFilter = selectedFilter,
+                        sortMode = sortMode,
+                        onSearchQueryChange = viewModel::onSearchQueryChanged,
+                        onFilterSelected = viewModel::onFilterSelected,
+                        onSortModeSelected = viewModel::onSortModeSelected,
+                        onRecipeClick = { id -> navController.navigate(Routes.recipeDetail(id)) },
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onOpenAddRecipe = {
+                            viewModel.resetExtractionState()
+                            showAddSheet = true
+                        },
+                        onOpenTelegramImport = {
+                            navController.navigate(Routes.SETTINGS) {
+                                popUpTo(Routes.RECIPES) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
                         }
-                    }
-                )
-            }
+                    )
+                }
 
-            composable(Routes.SHOPPING) {
-                ShoppingListScreen(
-                    items = shoppingItems,
-                    onTogglePurchased = viewModel::toggleShoppingPurchased,
-                    onAddManualItem = viewModel::addManualShoppingItem,
-                    onDeleteItem = viewModel::deleteShoppingItem,
-                    onClearPurchased = viewModel::clearPurchasedShopping
-                )
-            }
+                composable(Routes.SHOPPING) {
+                    ShoppingListScreen(
+                        items = shoppingItems,
+                        onTogglePurchased = viewModel::toggleShoppingPurchased,
+                        onAddManualItem = viewModel::addManualShoppingItem,
+                        onDeleteItem = viewModel::deleteShoppingItem,
+                        onClearPurchased = viewModel::clearPurchasedShopping
+                    )
+                }
 
-            composable(Routes.PANTRY) {
-                PantryScreen(
-                    items = pantryItems,
-                    onAddOrUpdateItem = viewModel::addOrUpdatePantryItem,
-                    onAdjustItem = viewModel::adjustPantryItem,
-                    onDeleteItem = viewModel::deletePantryItem
-                )
-            }
+                composable(Routes.PANTRY) {
+                    PantryScreen(
+                        items = pantryItems,
+                        onAddOrUpdateItem = viewModel::addOrUpdatePantryItem,
+                        onAdjustItem = viewModel::adjustPantryItem,
+                        onDeleteItem = viewModel::deletePantryItem
+                    )
+                }
 
-            composable(Routes.SETTINGS) {
-                SettingsScreen(
-                    settings = settings,
-                    apiTestState = apiTestState,
-                    bulkImportState = bulkImportState,
-                    updateState = updateState,
-                    onSaveGemini = viewModel::saveGeminiSettings,
-                    onTestGemini = viewModel::testGeminiConnection,
-                    onPickTelegramFile = viewModel::previewTelegramFile,
-                    onPickTelegramFolder = viewModel::previewTelegramFolder,
-                    onStartBulkImport = viewModel::startBulkImport,
-                    onTogglePauseBulk = viewModel::togglePauseBulkImport,
-                    onCancelBulk = viewModel::cancelBulkImport,
-                    onClearBulkState = viewModel::clearBulkImportState,
-                    onExportBackup = viewModel::exportBackup,
-                    onImportBackup = viewModel::importBackup,
-                    onSetPeriodicUpdates = viewModel::setPeriodicUpdatesEnabled,
-                    onCheckUpdatesNow = viewModel::checkForUpdatesNow,
-                    onDownloadUpdate = viewModel::downloadAndInstallUpdate,
-                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
-                    onInstallUpdate = viewModel::installDownloadedUpdate,
-                    onOpenInstallPermission = viewModel::openInstallPermissionSettings
-                )
-            }
+                composable(Routes.SETTINGS) {
+                    SettingsScreen(
+                        settings = settings,
+                        apiTestState = apiTestState,
+                        bulkImportState = bulkImportState,
+                        updateState = updateState,
+                        onSaveGemini = viewModel::saveGeminiSettings,
+                        onTestGemini = viewModel::testGeminiConnection,
+                        onPickTelegramFile = viewModel::previewTelegramFile,
+                        onPickTelegramFolder = viewModel::previewTelegramFolder,
+                        onStartBulkImport = viewModel::startBulkImport,
+                        onTogglePauseBulk = viewModel::togglePauseBulkImport,
+                        onCancelBulk = viewModel::cancelBulkImport,
+                        onClearBulkState = viewModel::clearBulkImportState,
+                        onExportBackup = viewModel::exportBackup,
+                        onImportBackup = viewModel::importBackup,
+                        onSetPeriodicUpdates = viewModel::setPeriodicUpdatesEnabled,
+                        onCheckUpdatesNow = viewModel::checkForUpdatesNow,
+                        onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                        onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                        onInstallUpdate = viewModel::installDownloadedUpdate,
+                        onOpenInstallPermission = viewModel::openInstallPermissionSettings
+                    )
+                }
 
-            composable(
-                route = Routes.RECIPE_DETAIL,
-                arguments = listOf(navArgument("recipeId") { type = NavType.LongType })
-            ) { entry ->
-                val recipeId = entry.arguments?.getLong("recipeId") ?: 0L
-                val detail by viewModel.observeRecipeDetail(recipeId)
-                    .collectAsStateWithLifecycle(initialValue = null)
+                composable(
+                    route = Routes.RECIPE_DETAIL,
+                    arguments = listOf(navArgument("recipeId") { type = NavType.LongType })
+                ) { entry ->
+                    val recipeId = entry.arguments?.getLong("recipeId") ?: 0L
+                    val detail by viewModel.observeRecipeDetail(recipeId)
+                        .collectAsStateWithLifecycle(initialValue = null)
 
-                RecipeDetailScreen(
-                    detail = detail,
-                    onBack = { navController.popBackStack() },
-                    onAddMissingToShopping = { d ->
-                        viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr)
-                    },
-                    onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
-                    onUpdateIngredient = viewModel::updateIngredientQuantity,
-                    onMarkAsCooked = viewModel::markRecipeAsCooked,
-                    onDeleteRecipe = viewModel::deleteRecipe
-                )
+                    RecipeDetailScreen(
+                        detail = detail,
+                        onBack = { navController.popBackStack() },
+                        onAddMissingToShopping = { d ->
+                            viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr)
+                        },
+                        onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
+                        onUpdateIngredient = viewModel::updateIngredientQuantity,
+                        onMarkAsCooked = viewModel::markRecipeAsCooked,
+                        onDeleteRecipe = viewModel::deleteRecipe
+                    )
+                }
             }
         }
     }
@@ -409,11 +430,13 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             onDismiss = {
                 showAddSheet = false
                 viewModel.setPendingShare(null)
-                viewModel.resetExtractionState()
+                // A running extraction continues in the background.
+                if (extractionState !is ExtractionUiState.Extracting) viewModel.resetExtractionState()
             },
             onExtract = { text, uris ->
                 viewModel.extractSingleRecipe(text, uris)
             },
+            onCancelExtraction = viewModel::cancelExtraction,
             onNavigateToSettings = {
                 navController.navigate(Routes.SETTINGS) {
                     popUpTo(Routes.RECIPES) { saveState = true }
