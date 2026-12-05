@@ -170,5 +170,10 @@ class RecipeImageStore(
         private const val MAX_SIDE = 960
         private const val MAX_DOWNLOAD_BYTES = 8L * 1024 * 1024
         const val USER_AGENT = "WasfatiHalal/1.0 (Android recipe app)"
+
+        /** Stored when the user removed a photo on purpose, so none is looked up again. */
+        const val NO_PHOTO = "none:"
+
+        fun isNoPhoto(uri: String) = uri.startsWith(NO_PHOTO)
     }
 }

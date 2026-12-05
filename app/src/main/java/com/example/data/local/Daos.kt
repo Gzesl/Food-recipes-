@@ -62,7 +62,7 @@ interface RecipeDao {
     @Query("SELECT COUNT(*) FROM recipes WHERE thumbnailUri = :uri")
     suspend fun countUsingThumbnail(uri: String): Int
 
-    @Query("SELECT * FROM recipes WHERE thumbnailUri = '' AND dishNameEn != ''")
+    @Query("SELECT * FROM recipes WHERE thumbnailUri = ''")
     suspend fun findWithoutPhoto(): List<RecipeEntity>
 
     @Query("SELECT titleAr FROM recipes WHERE isSuggested = 1")

@@ -296,25 +296,38 @@ $enrichedPostsText
         model: String,
         availableIngredients: List<String>,
         avoidTitles: List<String>,
-        count: Int = 4
+        count: Int = 4,
+        request: String = "",
+        tasteHint: String = ""
     ): List<ExtractedRecipeResult> = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
         }
         val have = availableIngredients.distinct().take(60).joinToString("، ")
-        val avoid = avoidTitles.distinct().take(40).joinToString("، ")
+        val avoid = avoidTitles.distinct().take(60).joinToString("، ")
+        val wish = request.trim().take(400)
+        val opening = when {
+            wish.isNotBlank() && have.isNotBlank() ->
+                "اقترح $count وصفات طبخ منزلية حلال ومختلفة عن بعضها تلبي هذا الطلب: «$wish».\nويُفضّل أن تستفيد من هذه المكونات المتوفرة عندي: $have"
+            wish.isNotBlank() ->
+                "اقترح $count وصفات طبخ منزلية حلال ومختلفة عن بعضها تلبي هذا الطلب: «$wish»."
+            have.isNotBlank() ->
+                "اقترح $count وصفات طبخ منزلية حلال ومختلفة عن بعضها، تعتمد أساساً على هذه المكونات المتوفرة عندي:\n$have"
+            else ->
+                "اقترح $count وصفات طبخ منزلية حلال متنوعة ومختلفة عن بعضها من مطابخ مختلفة."
+        }
         val prompt = """
-اقترح $count وصفات طبخ منزلية حلال ومختلفة عن بعضها، تعتمد أساساً على هذه المكونات المتوفرة عندي:
-$have
+$opening
 
 القواعد:
-- استخدم المكونات المتوفرة قدر الإمكان، ويُسمح بمكونات أساسية بسيطة (ملح، فلفل، زيت، ماء، بهارات شائعة) وبمكون أو مكونين إضافيين فقط عند الحاجة.
+- ${if (have.isNotBlank()) "استخدم المكونات المتوفرة قدر الإمكان، ويُسمح بمكونات أساسية بسيطة (ملح، فلفل، زيت، ماء، بهارات شائعة) وبمكونات إضافية قليلة عند الحاجة." else "استخدم مكونات متوفرة في السوبرماركت عادة."}
 - كل الوصفات حلال تماماً: بلا خنزير أو مشتقاته، وبلا كحول (لا نبيذ ولا بيرة ولا ميرين ولا ساكي)، وبلا جيلاتين غير معروف المصدر. اترك `halalSubstitutions` فارغة و`halalNote` فارغاً.
 - رتّبها من الأسهل إلى الأصعب، وقدّر `difficultyScore` والأوقات بواقعية.
 - اكتب كل شيء بالعربية بمقادير واضحة وخطوات مرقمة قصيرة.
 - ضع في `dishNameEn` الاسم الإنجليزي المعروف للطبق كما يُكتب عنوان مقالته في ويكيبيديا إن وُجد.
 - اترك `spokenTranscript` و`onScreenText` فارغين، وضع `sourcePlatform` = "مقترحة من التطبيق".
-${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات المقترحة سابقاً: $avoid" else ""}
+${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات الموجودة سابقاً: $avoid" else ""}
+${if (tasteHint.isNotBlank()) "- ذائقة المستخدم (مستخلصة من استخدامه للتطبيق): $tasteHint" else ""}
         """.trimIndent()
 
         val payload = JSONObject().apply {
@@ -349,6 +362,185 @@ ${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات المقترح�
      * Tries [primaryModel] first, then the known fallbacks, and finally any Flash model the
      * API key can still use (from ListModels) when the others are retired or unavailable.
      */
+    /**
+     * One turn of the AI chef chat. The chef answers in Arabic, may return full Halal recipes
+     * and, when asked to restock ("عبي لي الثلاجة"), a shopping cart grouped by store section.
+     */
+    suspend fun chefReply(
+        apiKey: String,
+        model: String,
+        history: List<ChefTurn>,
+        message: String,
+        pantry: List<String>,
+        tasteHint: String
+    ): ChefReply = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        val system = """
+أنت «الشيف»، طاهٍ عربي خبير وودود داخل تطبيق وصفات حلال. تتحدث بالعربية بلهجة بيضاء قريبة وبإيجاز.
+- تعرف مطابخ كل البلدان والمناطق (خليجية، شامية، مصرية، مغاربية، تركية، هندية، آسيوية، غربية، لاتينية...) وتشرحها ببساطة.
+- كل ما تقترحه حلال تماماً: لا خنزير ولا مشتقاته، ولا كحول بأي شكل (نبيذ، بيرة، ميرين، ساكي، روم...) ولا جيلاتين مجهول المصدر. إذا كان الطبق الأصلي يحتوي شيئاً منها فاستبدله ببديل حلال مناسب واذكر ذلك في الرد، مثل: مياه غازية بدل البيرة في التغطيس، ومرقة بدل النبيذ في الصلصات.
+- عندما يطلب المستخدم طبقاً أو وصفة، اكتب ردّاً قصيراً في `reply` وضع الوصفة الكاملة في `recipes` (عادة وصفة واحدة، وحتى 3 إذا طلب خيارات) بمقادير دقيقة وخطوات واضحة، وقدّر الصعوبة والأوقات بواقعية، وضع في `dishNameEn` الاسم الإنجليزي المعروف للطبق.
+- عندما يطلب تعبئة الثلاجة أو مقاضي الأسبوع أو «عربة تسوق كاملة»، املأ `cart` بأقسام السوبرماركت (مثل: الخضار والفواكه، اللحوم والدواجن، المجمدات والجاهزات، الألبان والأجبان، المخبوزات، البقالة الجافة، المعلبات والصلصات، البهارات، المشروبات، المنظفات) مع كمية ووحدة لكل صنف، واجعلها واقعية لعدد الأشخاص والمدة إن ذُكرا، ولا تضع أي صنف غير حلال.
+- راعِ ما في مخزون المستخدم فلا تضع في العربة ما هو متوفر عنده بكثرة.
+- في الدردشة العادية اترك `recipes` و`cart` فارغتين.
+${if (tasteHint.isNotBlank()) "- ذائقة المستخدم: $tasteHint" else ""}
+${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry.distinct().take(80).joinToString("، ")}" else ""}
+        """.trimIndent()
+
+        val contents = JSONArray()
+        history.takeLast(12).forEach { turn ->
+            if (turn.text.isBlank()) return@forEach
+            contents.put(JSONObject().apply {
+                put("role", if (turn.fromUser) "user" else "model")
+                put("parts", JSONArray().put(JSONObject().put("text", turn.text.take(4000))))
+            })
+        }
+        contents.put(JSONObject().apply {
+            put("role", "user")
+            put("parts", JSONArray().put(JSONObject().put("text", message.trim().take(2000))))
+        })
+
+        val payload = JSONObject().apply {
+            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+            put("contents", contents)
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("responseSchema", chefSchema())
+                put("maxOutputTokens", 16384)
+                put("temperature", 0.8)
+            })
+        }
+        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val items = root.optJSONArray("recipes") ?: JSONArray()
+        val recipes = (0 until items.length()).mapNotNull { i ->
+            val item = items.optJSONObject(i) ?: return@mapNotNull null
+            if (item.optString("titleAr").isBlank() || (item.optJSONArray("ingredients")?.length() ?: 0) == 0) return@mapNotNull null
+            runCatching {
+                parseRecipeJson(
+                    json = item,
+                    defaultPlatform = "الشيف الذكي",
+                    sourceUrl = "",
+                    sourcePostId = "",
+                    sourceText = ""
+                )
+            }.getOrNull()
+        }
+        val cartArray = root.optJSONArray("cart") ?: JSONArray()
+        val cart = (0 until cartArray.length()).mapNotNull { i ->
+            val section = cartArray.optJSONObject(i) ?: return@mapNotNull null
+            val sectionItems = section.optJSONArray("items") ?: return@mapNotNull null
+            val list = (0 until sectionItems.length()).mapNotNull { j ->
+                val obj = sectionItems.optJSONObject(j) ?: return@mapNotNull null
+                val name = obj.optString("nameAr").trim()
+                if (name.isBlank()) null
+                else CartItem(name, obj.optDouble("quantity", 1.0).takeIf { q -> q.isFinite() && q > 0 } ?: 1.0, obj.optString("unit").trim())
+            }
+            if (list.isEmpty()) null else CartSection(section.optString("sectionAr").trim().ifBlank { "متفرقات" }, list)
+        }
+        ChefReply(
+            reply = root.optString("reply").trim().ifBlank {
+                if (recipes.isNotEmpty() || cart.isNotEmpty()) "تفضل، هذا ما جهزته لك." else "لم أفهم الطلب جيداً، ممكن توضحه أكثر؟"
+            },
+            recipes = recipes,
+            cart = cart
+        )
+    }
+
+    /** Names and files an ingredient or store item the local catalog does not know. */
+    suspend fun lookupGroceryItem(apiKey: String, model: String, query: String): GroceryLookup = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        val prompt = """
+المستخدم يريد إضافة هذا الصنف إلى قائمة مكوناته في تطبيق طبخ حلال: «${query.trim().take(120)}»
+- أعطِ اسمه العربي الشائع في السوبرماركت في `nameAr` (صحح الإملاء إن لزم).
+- `sectionAr`: قسم السوبرماركت المناسب (مثل: المجمدات والجاهزات، الخضار، الفواكه، اللحوم والدواجن، الأسماك، الألبان والأجبان، المخبوزات، البقالة الجافة، المعلبات والصلصات، البهارات، المشروبات، الحلويات).
+- `keywords`: من 2 إلى 6 أسماء أو تهجئات أخرى له بالعربية والإنجليزية كما قد تُكتب في الوصفات.
+- `isHalal`: false فقط إذا كان الصنف نفسه غير حلال (خنزير ومشتقاته أو مشروب كحولي)، وإلا true.
+- `noteAr`: ملاحظة قصيرة جداً إن وُجدت (مثلاً: تأكد من شهادة الحلال)، أو فارغة.
+        """.trimIndent()
+        val schema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("nameAr", JSONObject().put("type", "STRING"))
+                put("sectionAr", JSONObject().put("type", "STRING"))
+                put("keywords", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                put("isHalal", JSONObject().put("type", "BOOLEAN"))
+                put("noteAr", JSONObject().put("type", "STRING"))
+            })
+            put("required", JSONArray(listOf("nameAr", "sectionAr", "keywords", "isHalal")))
+        }
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("responseSchema", schema)
+                put("maxOutputTokens", 1024)
+            })
+        }
+        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val keywords = root.optJSONArray("keywords")?.let { k -> (0 until k.length()).map { k.optString(it).trim() } }
+            .orEmpty().filter { it.isNotBlank() }
+        val name = root.optString("nameAr").trim().ifBlank { query.trim() }
+        GroceryLookup(
+            nameAr = name,
+            sectionAr = root.optString("sectionAr").trim(),
+            keywords = keywords,
+            isHalal = root.optBoolean("isHalal", true) && !HalalSanitizer.isExplicitlyNonHalal(name),
+            noteAr = root.optString("noteAr").trim()
+        )
+    }
+
+    private fun chefSchema(): JSONObject {
+        val recipeProps = JSONObject()
+        recipePropertiesMap().filterKeys { it != "spokenTranscript" && it != "onScreenText" }
+            .forEach { (k, v) -> recipeProps.put(k, v) }
+        return JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("reply", JSONObject().put("type", "STRING"))
+                put("recipes", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", recipeProps)
+                        put("required", JSONArray(listOf("titleAr", "difficultyScore", "prepTimeMinutes", "cookTimeMinutes", "ingredients", "steps")))
+                        put("propertyOrdering", JSONArray(RECIPE_PROPERTY_ORDER.filter { it != "spokenTranscript" && it != "onScreenText" }))
+                    })
+                })
+                put("cart", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("sectionAr", JSONObject().put("type", "STRING"))
+                            put("items", JSONObject().apply {
+                                put("type", "ARRAY")
+                                put("items", JSONObject().apply {
+                                    put("type", "OBJECT")
+                                    put("properties", JSONObject().apply {
+                                        put("nameAr", JSONObject().put("type", "STRING"))
+                                        put("quantity", JSONObject().put("type", "NUMBER"))
+                                        put("unit", JSONObject().put("type", "STRING"))
+                                    })
+                                    put("required", JSONArray(listOf("nameAr", "quantity", "unit")))
+                                })
+                            })
+                        })
+                        put("required", JSONArray(listOf("sectionAr", "items")))
+                    })
+                })
+            })
+            put("required", JSONArray(listOf("reply")))
+            put("propertyOrdering", JSONArray(listOf("reply", "recipes", "cart")))
+        }
+    }
+
     private suspend fun executeWithFallback(apiKey: String, primaryModel: String, payload: JSONObject): String {
         val tried = mutableSetOf<String>()
         var lastError: GeminiApiException? = null
@@ -671,11 +863,11 @@ ${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات المقترح�
             .ifBlank { json.optString("extractedVisualText", "").trim() }
         return buildString {
             if (spoken.isNotBlank()) {
-                append("🎙️ الكلام المنطوق في الفيديو:\n").append(spoken)
+                append("الكلام المنطوق في الفيديو:\n").append(spoken)
             }
             if (onScreen.isNotBlank()) {
                 if (isNotEmpty()) append("\n\n")
-                append("📝 النص الظاهر على الشاشة:\n").append(onScreen)
+                append("النص الظاهر على الشاشة:\n").append(onScreen)
             }
         }
     }
@@ -780,6 +972,27 @@ ${if (avoid.isNotBlank()) "- لا تكرر هذه الوصفات المقترح�
         }
     }
 }
+
+/** A message in the chef chat, as sent back to the model for context. */
+data class ChefTurn(val fromUser: Boolean, val text: String)
+
+data class CartItem(val nameAr: String, val quantity: Double, val unit: String)
+
+data class CartSection(val sectionAr: String, val items: List<CartItem>)
+
+data class ChefReply(
+    val reply: String,
+    val recipes: List<ExtractedRecipeResult>,
+    val cart: List<CartSection>
+)
+
+data class GroceryLookup(
+    val nameAr: String,
+    val sectionAr: String,
+    val keywords: List<String>,
+    val isHalal: Boolean,
+    val noteAr: String
+)
 
 class GeminiApiException(
     message: String,

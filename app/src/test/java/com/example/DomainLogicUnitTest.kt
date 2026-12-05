@@ -12,6 +12,9 @@ import com.example.domain.IngredientCatalog
 import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
 import com.example.domain.StockMatchLevel
+import com.example.domain.TasteEvent
+import com.example.domain.TasteProfile
+import com.example.domain.TasteProfiler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -291,7 +294,97 @@ class DomainLogicUnitTest {
         assertFalse(GitHubUpdater.isNewerVersion("v1.2.30", "1.3.1"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.4.10", "1.3.9"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.5.12", "1.4.11"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.6.14", "1.5.13"))
+        assertFalse(GitHubUpdater.isNewerVersion("v1.5.13", "1.6.14"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
+    }
+
+    @Test
+    fun frozenProductsAreNotRawChickenOrMeat() {
+        assertEquals(setOf("frozen_breaded_burger"), IngredientCatalog.satisfyingChoices("برقر دجاج بالبقسماط"))
+        assertEquals(setOf("frozen_beef_burger"), IngredientCatalog.satisfyingChoices("برقر لحم"))
+        assertEquals(setOf("frozen_kofta"), IngredientCatalog.satisfyingChoices("كفتة مجمدة"))
+        assertEquals(setOf("frozen_kebab"), IngredientCatalog.satisfyingChoices("كباب لحم مجمد"))
+        assertEquals(setOf("frozen_nuggets"), IngredientCatalog.satisfyingChoices("نجت دجاج"))
+        assertEquals(setOf("frozen_chicken_shawarma"), IngredientCatalog.satisfyingChoices("شاورما دجاج مجمدة"))
+        assertEquals(setOf("frozen_zinger"), IngredientCatalog.satisfyingChoices("زنجر"))
+        assertEquals(setOf("frozen_mashab"), IngredientCatalog.satisfyingChoices("مسحب دجاج"))
+        assertTrue("frozen_fries" in IngredientCatalog.satisfyingChoices("بطاطس مجمدة"))
+        assertEquals(setOf("sambosa_sheets"), IngredientCatalog.satisfyingChoices("رقائق سمبوسة"))
+        assertEquals(setOf("frozen_sambosa"), IngredientCatalog.satisfyingChoices("سمبوسة"))
+        // Raw cuts still work as before.
+        assertEquals(setOf("chicken_breast"), IngredientCatalog.satisfyingChoices("صدور دجاج"))
+        assertEquals(setOf("meat_minced"), IngredientCatalog.satisfyingChoices("لحم مفروم"))
+        assertEquals(setOf("chicken_breast"), IngredientCatalog.satisfyingChoices("شاورما دجاج"))
+
+        val frozenNames = IngredientCatalog.byCategory()[com.example.domain.ChoiceCategory.FROZEN].orEmpty().map { it.nameAr }
+        listOf(
+            "برقر دجاج بالبقسماط", "زنجر", "مسحب دجاج", "نجت دجاج", "ستربس دجاج", "شاورما دجاج مجمدة", "برقر لحم",
+            "كباب لحم مجمد", "كفتة مجمدة", "بطاطس مجمدة", "حلقات بصل", "أصابع موزاريلا", "سبرينغ رول", "خضار مجمدة"
+        ).forEach { assertTrue("missing $it", it in frozenNames) }
+        assertTrue(frozenNames.any { it.startsWith("سمبوسة") })
+        assertEquals("المجمدات والجاهزات", com.example.domain.ChoiceCategory.FROZEN.labelAr)
+    }
+
+    @Test
+    fun customItemsJoinTheCatalogAndMatchRecipes() {
+        val custom = IngredientCatalog.customItem("معجون كاري أخضر", listOf("green curry paste"), "المعلبات والصلصات")
+        try {
+            assertTrue(IngredientCatalog.satisfyingChoices("معجون كاري أخضر").isEmpty())
+            IngredientCatalog.setCustomItems(listOf(custom))
+            assertEquals(setOf(custom.id), IngredientCatalog.satisfyingChoices("ملعقة معجون كاري أخضر"))
+            assertEquals(custom, IngredientCatalog.byId(custom.id))
+            assertEquals(custom.id, IngredientCatalog.findByName("معجون كاري أخضر")?.id)
+
+            val recipe = RecipeWithIngredients(
+                recipe = RecipeEntity(id = 9, titleAr = "كاري أخضر", difficultyScore = 3),
+                ingredients = listOf(cookIng("معجون كاري أخضر"), cookIng("ملح"))
+            )
+            val result = CookNowMatcher.match(listOf(recipe), setOf(custom.id), emptyList(), assumeStaples = true)
+            assertEquals(1, result.ready.size)
+        } finally {
+            IngredientCatalog.setCustomItems(emptyList())
+        }
+    }
+
+    private fun tasteRecipe(id: Long, title: String, difficulty: Int, vararg names: String) = RecipeWithIngredients(
+        recipe = RecipeEntity(id = id, titleAr = title, difficultyScore = difficulty, isSuggested = true),
+        ingredients = names.map { cookIng(it) }
+    )
+
+    @Test
+    fun tasteProfileLearnsFromBehaviourAndRespectsAvoidedIngredients() {
+        val wings = tasteRecipe(1, "أجنحة بالفرن", 2, "أجنحة دجاج", "ثوم", "ملح")
+        val fish = tasteRecipe(2, "سمك مشوي", 3, "فيليه سمك", "ليمون", "ملح")
+        val pasta = tasteRecipe(3, "معكرونة بالدجاج", 3, "معكرونة", "صدور دجاج", "كريمة طبخ")
+
+        var profile = TasteProfile()
+        assertTrue(TasteProfiler.forYou(profile, listOf(wings, fish, pasta)).isEmpty())
+
+        profile = TasteProfiler.record(profile, TasteEvent.COOKED, wings.ingredients.map { it.nameAr }, 2)
+        profile = TasteProfiler.record(profile, TasteEvent.SAVED, listOf("دجاج بالعظم", "أرز بسمتي"), 4)
+        profile = TasteProfiler.record(profile, TasteEvent.OPENED, fish.ingredients.map { it.nameAr }, 3)
+        profile = TasteProfiler.recordIngredientChoice(profile, "chicken_breast")
+        assertTrue(profile.isLearned)
+        // Salt says nothing about taste.
+        assertNull(profile.weights["salt"])
+
+        val ranked = TasteProfiler.forYou(profile, listOf(fish, pasta, wings))
+        assertEquals(1L, ranked.first().recipe.id)
+        assertTrue(ranked.indexOfFirst { it.recipe.id == 2L } > ranked.indexOfFirst { it.recipe.id == 3L })
+
+        // Avoiding fish removes fish dishes entirely.
+        profile = TasteProfiler.toggleAvoided(profile, "fish_fillet")
+        assertTrue(TasteProfiler.usesAvoided(profile, fish))
+        assertTrue(TasteProfiler.forYou(profile, listOf(fish, pasta, wings)).none { it.recipe.id == 2L })
+        assertTrue(TasteProfiler.promptHint(profile).contains("فيليه سمك"))
+
+        // Saved and restored without loss.
+        val restored = TasteProfiler.decode(TasteProfiler.encode(profile))
+        assertEquals(profile.avoided, restored.avoided)
+        assertEquals(profile.eventCount, restored.eventCount)
+        assertEquals(profile.weights.keys, restored.weights.keys)
+        assertEquals(TasteProfile(), TasteProfiler.decode(""))
     }
 }

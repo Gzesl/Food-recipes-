@@ -10,9 +10,15 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.IngredientCatalog
+import com.example.domain.IngredientChoice
+import com.example.domain.TasteProfile
+import com.example.domain.TasteProfiler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "wasfati_settings")
 
@@ -65,6 +71,70 @@ class SettingsStore(private val context: Context) {
         val BUILTIN_SUGGESTIONS_VERSION = intPreferencesKey("builtin_suggestions_version")
         val COOK_NOW_SELECTION = stringSetPreferencesKey("cook_now_selection")
         val COOK_NOW_ASSUME_STAPLES = booleanPreferencesKey("cook_now_assume_staples")
+        val TASTE_PROFILE = stringPreferencesKey("taste_profile_v1")
+        val CUSTOM_CATALOG = stringPreferencesKey("custom_catalog_items_v1")
+    }
+
+    /** "ملف ذائقتك", kept only on this device. */
+    val tasteProfile: Flow<TasteProfile> =
+        context.dataStore.data.map { TasteProfiler.decode(it[Keys.TASTE_PROFILE]) }
+
+    /** Applies [change] to the stored taste profile in one step. */
+    suspend fun updateTasteProfile(change: (TasteProfile) -> TasteProfile) {
+        context.dataStore.edit { prefs ->
+            val current = TasteProfiler.decode(prefs[Keys.TASTE_PROFILE])
+            prefs[Keys.TASTE_PROFILE] = TasteProfiler.encode(change(current))
+        }
+    }
+
+    suspend fun resetTasteProfile() {
+        context.dataStore.edit { it.remove(Keys.TASTE_PROFILE) }
+    }
+
+    /** Ingredients and store items the user added to the picker (by hand or with the AI lookup). */
+    val customCatalogItems: Flow<List<IngredientChoice>> =
+        context.dataStore.data.map { decodeCustomItems(it[Keys.CUSTOM_CATALOG]) }
+
+    suspend fun addCustomCatalogItem(item: IngredientChoice) {
+        context.dataStore.edit { prefs ->
+            val items = decodeCustomItems(prefs[Keys.CUSTOM_CATALOG]).filterNot { it.id == item.id } + item
+            prefs[Keys.CUSTOM_CATALOG] = encodeCustomItems(items.takeLast(300))
+        }
+    }
+
+    suspend fun removeCustomCatalogItem(id: String) {
+        context.dataStore.edit { prefs ->
+            val items = decodeCustomItems(prefs[Keys.CUSTOM_CATALOG]).filterNot { it.id == id }
+            prefs[Keys.CUSTOM_CATALOG] = encodeCustomItems(items)
+        }
+    }
+
+    private fun encodeCustomItems(items: List<IngredientChoice>): String = JSONArray().apply {
+        items.forEach { item ->
+            put(JSONObject().apply {
+                put("id", item.id)
+                put("nameAr", item.nameAr)
+                put("sectionAr", item.sectionAr)
+                put("keywords", JSONArray(item.keywords))
+            })
+        }
+    }.toString()
+
+    private fun decodeCustomItems(text: String?): List<IngredientChoice> {
+        if (text.isNullOrBlank()) return emptyList()
+        return try {
+            val array = JSONArray(text)
+            (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optString("nameAr").trim()
+                if (name.isBlank()) return@mapNotNull null
+                val keywords = o.optJSONArray("keywords")?.let { k -> (0 until k.length()).map { k.optString(it) } }.orEmpty()
+                IngredientCatalog.customItem(name, keywords, o.optString("sectionAr"))
+                    .copy(id = o.optString("id").ifBlank { IngredientCatalog.customItem(name).id })
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     /** Ingredients picked in "وش أقدر أطبخ؟" (catalog ids). */

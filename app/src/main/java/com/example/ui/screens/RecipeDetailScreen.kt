@@ -226,6 +226,8 @@ fun RecipeDetailScreen(
             val steps = remember(recipe.stepsJson) {
                 parseStepsJson(recipe.stepsJson)
             }
+            val hasPhoto = recipe.thumbnailUri.isNotBlank() &&
+                !com.example.data.media.RecipeImageStore.isNoPhoto(recipe.thumbnailUri)
 
             LazyColumn(
                 modifier = Modifier
@@ -245,7 +247,6 @@ fun RecipeDetailScreen(
                         DishImage(
                             imageUri = recipe.thumbnailUri,
                             titleAr = recipe.titleAr,
-                            ingredientNames = detail.data.ingredients.map { it.nameAr },
                             showTitleOnPlaceholder = true,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -269,10 +270,10 @@ fun RecipeDetailScreen(
                                 ) {
                                     Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text(if (recipe.thumbnailUri.isBlank()) "إضافة صورة" else "تغيير الصورة")
+                                    Text(if (!hasPhoto) "إضافة صورة" else "تغيير الصورة")
                                 }
                             }
-                            if (recipe.thumbnailUri.isNotBlank()) {
+                            if (hasPhoto) {
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
@@ -299,7 +300,7 @@ fun RecipeDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = if (isSavedToMine) "وصفة مقترحة من التطبيق، ونسخة منها محفوظة في وصفاتي ✓"
+                                    text = if (isSavedToMine) "وصفة مقترحة من التطبيق، ونسخة منها محفوظة في وصفاتي"
                                     else "وصفة مقترحة من التطبيق (ليست من وصفاتك).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -445,7 +446,7 @@ fun RecipeDetailScreen(
                                     substitutions.forEach { sub ->
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = "• ${sub.originalItem} ⬅ ${sub.halalReplacement}",
+                                                text = "• ${sub.originalItem}: يُستبدل بـ ${sub.halalReplacement}",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = HalalBadgeGreen
                                             )

@@ -83,14 +83,25 @@ fun CookNowScreen(
     onRecipeClick: (Long) -> Unit,
     onAddMissingToShopping: (CookNowMatch) -> Unit,
     onSuggestRecipes: () -> Unit,
+    avoidedIds: Set<String> = emptySet(),
+    onToggleAvoid: (String) -> Unit = {},
+    lookupBusy: Boolean = false,
+    onAddCustom: (String, Boolean) -> Unit = { _, _ -> },
+    onRemoveCustom: (String) -> Unit = {},
+    customItems: List<IngredientChoice> = emptyList(),
     modifier: Modifier = Modifier
 ) {
+    // Re-read the catalog when the user's own items change.
+    val categories = remember(customItems) { IngredientCatalog.byCategory() }
     var tab by rememberSaveable { mutableStateOf(0) }
+    var avoidMode by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val expanded = remember {
         mutableStateMapOf<ChoiceCategory, Boolean>().apply {
             put(ChoiceCategory.POULTRY, true)
             put(ChoiceCategory.MEAT, true)
+            put(ChoiceCategory.FROZEN, true)
+            put(ChoiceCategory.CUSTOM, true)
         }
     }
     val haveCount = (selectedIds + pantryIds).size
@@ -152,10 +163,39 @@ fun CookNowScreen(
                     }
                 }
                 item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(
+                            selected = !avoidMode,
+                            onClick = { avoidMode = false },
+                            label = { Text("عندي") },
+                            modifier = Modifier.testTag("cook_now_mode_have")
+                        )
+                        FilterChip(
+                            selected = avoidMode,
+                            onClick = { avoidMode = true },
+                            label = { Text("أتجنبه (${avoidedIds.size})") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer
+                            ),
+                            modifier = Modifier.testTag("cook_now_mode_avoid")
+                        )
+                    }
+                }
+                if (avoidMode) {
+                    item {
+                        Text(
+                            "اختر المكونات التي لا تريدها أبداً؛ تُستبعد الوصفات التي فيها من النتائج وتُراعى في الاقتراحات.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                item {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        placeholder = { Text("ابحث عن مكون…") },
+                        placeholder = { Text("ابحث عن أي مكون أو منتج…") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         trailingIcon = {
                             if (query.isNotBlank()) {
@@ -183,7 +223,22 @@ fun CookNowScreen(
                 }
 
                 val folded = IngredientCatalog.fold(query)
-                IngredientCatalog.byCategory().forEach { (category, choices) ->
+                val exactMatch = folded.isNotBlank() && categories.values.flatten().any {
+                    IngredientCatalog.fold(it.nameAr) == folded || it.keywords.any { k -> IngredientCatalog.fold(k) == folded }
+                }
+                if (folded.isNotBlank() && !exactMatch) {
+                    item(key = "add_custom") {
+                        AddCustomCard(
+                            query = query.trim(),
+                            busy = lookupBusy,
+                            onAdd = { askAi ->
+                                onAddCustom(query.trim(), askAi)
+                                if (!askAi) query = ""
+                            }
+                        )
+                    }
+                }
+                categories.forEach { (category, choices) ->
                     val visible = if (folded.isBlank()) choices else choices.filter {
                         IngredientCatalog.fold(it.nameAr).contains(folded) ||
                             it.keywords.any { k -> IngredientCatalog.fold(k).contains(folded) }
@@ -199,8 +254,11 @@ fun CookNowScreen(
                             open = open,
                             selectedIds = selectedIds,
                             pantryIds = pantryIds,
+                            avoidedIds = avoidedIds,
+                            avoidMode = avoidMode,
                             onToggleOpen = { expanded[category] = !open },
-                            onToggleChoice = onToggleChoice
+                            onToggleChoice = { id -> if (avoidMode) onToggleAvoid(id) else onToggleChoice(id) },
+                            onRemoveCustom = onRemoveCustom
                         )
                     }
                 }
@@ -232,13 +290,13 @@ fun CookNowScreen(
                     }
                 }
                 if (result.ready.isNotEmpty()) {
-                    item { SectionTitle("✅ تقدر تطبخها الآن (${result.ready.size})") }
+                    item { SectionTitle("تقدر تطبخها الآن (${result.ready.size})") }
                     items(result.ready, key = { "ready_${it.recipe.recipe.id}" }) { match ->
                         CookNowRecipeRow(match, onRecipeClick, onAddMissingToShopping)
                     }
                 }
                 if (result.almost.isNotEmpty()) {
-                    item { SectionTitle("🛒 ينقصها مكون أو مكونان (${result.almost.size})") }
+                    item { SectionTitle("ينقصها مكون أو مكونان (${result.almost.size})") }
                     items(result.almost, key = { "almost_${it.recipe.recipe.id}" }) { match ->
                         CookNowRecipeRow(match, onRecipeClick, onAddMissingToShopping)
                     }
@@ -262,8 +320,11 @@ private fun CategoryCard(
     open: Boolean,
     selectedIds: Set<String>,
     pantryIds: Set<String>,
+    avoidedIds: Set<String>,
+    avoidMode: Boolean,
     onToggleOpen: () -> Unit,
-    onToggleChoice: (String) -> Unit
+    onToggleChoice: (String) -> Unit,
+    onRemoveCustom: (String) -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -276,10 +337,10 @@ private fun CategoryCard(
                 modifier = Modifier.fillMaxWidth().clickable(onClick = onToggleOpen),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("${category.emoji}  ${category.labelAr}", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(category.labelAr, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 if (pickedCount > 0) {
                     Text(
-                        "$pickedCount ✓",
+                        "$pickedCount مختار",
                         style = MaterialTheme.typography.labelMedium,
                         color = HalalBadgeGreen
                     )
@@ -295,12 +356,30 @@ private fun CategoryCard(
                     choices.forEach { choice ->
                         val inPantry = choice.id in pantryIds
                         val picked = choice.id in selectedIds
+                        val avoided = choice.id in avoidedIds
+                        val label = when {
+                            avoided -> "${choice.nameAr} · أتجنبه"
+                            inPantry && !avoidMode -> "${choice.nameAr} · بالمخزون"
+                            else -> choice.nameAr
+                        }
                         FilterChip(
-                            selected = picked || inPantry,
+                            selected = if (avoidMode) avoided else picked || inPantry,
                             // Pantry stock is managed in "مخزون المطبخ", so it cannot be unticked here.
-                            onClick = { if (!inPantry) onToggleChoice(choice.id) },
-                            label = { Text(if (inPantry) "${choice.nameAr} · بالمخزون" else choice.nameAr) },
-                            colors = FilterChipDefaults.filterChipColors(
+                            onClick = { if (avoidMode || !inPantry) onToggleChoice(choice.id) },
+                            label = { Text(label) },
+                            trailingIcon = if (choice.category == ChoiceCategory.CUSTOM && !avoidMode) {
+                                {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "حذف ${choice.nameAr} من القائمة",
+                                        modifier = Modifier.size(16.dp).clickable { onRemoveCustom(choice.id) }
+                                    )
+                                }
+                            } else null,
+                            colors = if (avoidMode || avoided) FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer
+                            ) else FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                 selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                             ),
@@ -308,6 +387,36 @@ private fun CategoryCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Shown when a search finds nothing: add the item as typed, or let the AI name and file it. */
+@Composable
+private fun AddCustomCard(query: String, busy: Boolean, onAdd: (askAi: Boolean) -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        modifier = Modifier.fillMaxWidth().testTag("cook_now_add_custom")
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "«$query» غير موجود في القائمة. أضفه لتختاره دائماً، أو دع الذكاء الاصطناعي يتعرف عليه ويضعه في قسمه المناسب.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { onAdd(true) }, enabled = !busy, shape = RoundedCornerShape(12.dp)) {
+                    if (busy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("جاري التعرف…")
+                    } else {
+                        Text("تعرّف عليه بالذكاء الاصطناعي")
+                    }
+                }
+                TextButton(onClick = { onAdd(false) }, enabled = !busy) { Text("أضف كما هو") }
             }
         }
     }
@@ -366,7 +475,6 @@ private fun CookNowRecipeRow(
             DishImage(
                 imageUri = recipe.thumbnailUri,
                 titleAr = recipe.titleAr,
-                ingredientNames = match.recipe.ingredients.map { it.nameAr },
                 modifier = Modifier.size(84.dp).clip(RoundedCornerShape(12.dp))
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -397,7 +505,7 @@ private fun CookNowRecipeRow(
                         Text("أضف الناقص لقائمة المقاضي")
                     }
                 } else {
-                    Text("كل المكونات متوفرة ✓", style = MaterialTheme.typography.bodySmall, color = HalalBadgeGreen)
+                    Text("كل المكونات متوفرة", style = MaterialTheme.typography.bodySmall, color = HalalBadgeGreen)
                 }
             }
         }

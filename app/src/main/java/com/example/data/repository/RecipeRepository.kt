@@ -17,7 +17,11 @@ import com.example.data.media.MediaAttachment
 import com.example.data.media.MediaKind
 import com.example.data.media.RecipeImageStore
 import com.example.data.media.VideoMediaProcessor
+import com.example.data.network.CartSection
+import com.example.data.network.ChefReply
+import com.example.data.network.ChefTurn
 import com.example.data.network.DishPhotoFinder
+import com.example.data.network.GroceryLookup
 import com.example.data.network.ExtractedRecipeResult
 import com.example.data.network.GeminiFileUploader
 import com.example.data.network.GeminiRecipeExtractor
@@ -26,6 +30,9 @@ import com.example.data.network.TelegramPostInput
 import com.example.data.preferences.SettingsStore
 import com.example.domain.BuiltInSuggestions
 import com.example.domain.HalalSanitizer
+import com.example.domain.IngredientCatalog
+import com.example.domain.TasteEvent
+import com.example.domain.TasteProfiler
 import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
 import com.example.domain.RecipePantryMatch
@@ -37,6 +44,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import java.util.UUID
 import kotlin.math.max
 
 data class RecipeDisplayModel(
@@ -159,17 +168,23 @@ class RecipeRepository(private val context: Context) {
 
     /**
      * Gives a recipe a photo if it has none: the picked image or a frame of the picked video,
-     * then the video's cover image, then a photo of the dish from Wikipedia. Best effort.
+     * then the video's cover image, then a real photo of the dish found online (TheMealDB or
+     * Wikipedia, else a dish made with the same main ingredient). Best effort.
      */
     suspend fun ensureDishPhoto(recipeId: Long, mediaUris: List<Uri> = emptyList(), coverUrl: String = "") {
         try {
-            val recipe = recipeDao.getRecipeById(recipeId)?.recipe ?: return
+            val full = recipeDao.getRecipeById(recipeId) ?: return
+            val recipe = full.recipe
             if (recipe.thumbnailUri.isNotBlank()) return
             val photo = mediaUris.sortedBy { uri ->
                 if (context.contentResolver.getType(uri).orEmpty().startsWith("image/")) 0 else 1
             }.firstNotNullOfOrNull { imageStore.saveFromLocal(it) }
                 ?: coverUrl.takeIf { it.isNotBlank() }?.let { imageStore.saveFromUrl(it) }
-                ?: photoFinder.findPhotoUrl(recipe.dishNameEn, recipe.titleAr)?.let { imageStore.saveFromUrl(it) }
+                ?: photoFinder.findPhotoUrl(
+                    recipe.dishNameEn,
+                    recipe.titleAr,
+                    full.ingredients.sortedBy { it.sortOrder }.map { it.nameAr }
+                )?.let { imageStore.saveFromUrl(it) }
             if (photo != null) recipeDao.setThumbnail(recipeId, photo)
         } catch (e: CancellationException) {
             throw e
@@ -197,13 +212,14 @@ class RecipeRepository(private val context: Context) {
 
     suspend fun removeRecipePhoto(recipeId: Long) {
         val old = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
-        recipeDao.setThumbnail(recipeId, "")
+        // Remember the choice, so no photo is looked up for it again.
+        recipeDao.setThumbnail(recipeId, RecipeImageStore.NO_PHOTO)
         synchronized(photoLookupTried) { photoLookupTried.add(recipeId) }
         deletePhotoIfUnused(old)
     }
 
     private suspend fun deletePhotoIfUnused(uri: String) {
-        if (uri.isNotBlank() && recipeDao.countUsingThumbnail(uri) == 0) imageStore.delete(uri)
+        if (uri.isNotBlank() && !RecipeImageStore.isNoPhoto(uri) && recipeDao.countUsingThumbnail(uri) == 0) imageStore.delete(uri)
     }
 
     // ---- App-suggested recipes ("وصفات مقترحة") ----
@@ -219,19 +235,26 @@ class RecipeRepository(private val context: Context) {
         settingsStore.setBuiltInSuggestionsVersion(BuiltInSuggestions.VERSION)
     }
 
-    /** Asks Gemini for new Halal recipes using [availableIngredients]; returns how many were added. */
-    suspend fun generateSuggestions(availableIngredients: List<String>): Int {
+    /**
+     * Asks Gemini for new Halal recipes (from [availableIngredients], a free-form [request] such
+     * as "أكلات هندية بالدجاج", or both) and adds them to "وصفات مقترحة"; returns how many were
+     * added. New recipes arrive this way without an app update.
+     */
+    suspend fun generateSuggestions(availableIngredients: List<String>, request: String = "", count: Int = 4): Int {
         val settings = settingsStore.getSnapshot()
         require(settings.geminiApiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
         }
-        require(availableIngredients.isNotEmpty()) { "اختر بعض المكونات المتوفرة لديك أولاً." }
         val existing = recipeDao.suggestedTitles()
+        val profile = settingsStore.tasteProfile.first()
         val suggestions = geminiExtractor.suggestRecipes(
             apiKey = settings.geminiApiKey,
             model = settings.geminiModel,
             availableIngredients = availableIngredients,
-            avoidTitles = existing
+            avoidTitles = existing,
+            count = count,
+            request = request,
+            tasteHint = TasteProfiler.promptHint(profile)
         )
         rememberWorkingModel(settings.geminiModel)
         val known = existing.map { it.trim() }.toMutableSet()
@@ -239,12 +262,123 @@ class RecipeRepository(private val context: Context) {
         for (s in suggestions) {
             if (!known.add(s.recipe.titleAr.trim())) continue
             newIds += recipeDao.insertRecipeWithIngredients(
-                s.recipe.copy(isSuggested = true, sourcePlatform = "مقترحة من التطبيق"),
+                s.recipe.copy(
+                    isSuggested = true,
+                    sourcePlatform = "مقترحة من التطبيق",
+                    sourcePostId = "ai:" + UUID.randomUUID().toString()
+                ),
                 s.ingredients
             )
         }
         for (id in newIds) ensureDishPhoto(id)
         return newIds.size
+    }
+
+    // ---- AI chef ----
+
+    suspend fun chefReply(history: List<ChefTurn>, message: String): ChefReply {
+        val settings = settingsStore.getSnapshot()
+        require(settings.geminiApiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        val pantry = pantryDao.getAllPantrySnapshot().filter { it.status != PantryStatus.OUT && it.quantity > 0.001 }.map { it.nameAr }
+        val reply = geminiExtractor.chefReply(
+            apiKey = settings.geminiApiKey,
+            model = settings.geminiModel,
+            history = history,
+            message = message,
+            pantry = pantry,
+            tasteHint = TasteProfiler.promptHint(settingsStore.tasteProfile.first())
+        )
+        rememberWorkingModel(settings.geminiModel)
+        return reply
+    }
+
+    /** A real photo address for a dish the chef described (not saved yet), or null. */
+    suspend fun findDishPhotoUrl(dishNameEn: String, titleAr: String, ingredientNames: List<String>): String? =
+        try {
+            photoFinder.findPhotoUrl(dishNameEn, titleAr, ingredientNames)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+
+    /**
+     * Saves a recipe from the chef chat straight into "وصفاتي" (saving it twice returns the same
+     * recipe). [photoUrl] is the photo already shown in the chat, if any.
+     */
+    suspend fun saveChefRecipe(result: ExtractedRecipeResult, photoUrl: String?): Long {
+        val key = "chef:" + IngredientCatalog.fold(result.recipe.titleAr).replace(' ', '_') + ":" +
+            result.ingredients.joinToString("|") { IngredientCatalog.fold(it.nameAr) }.hashCode()
+        recipeDao.findBySourcePostId(key)?.let { return it.id }
+        val id = recipeDao.insertRecipeWithIngredients(
+            result.recipe.copy(
+                id = 0,
+                isSuggested = false,
+                sourcePlatform = "الشيف الذكي",
+                sourcePostId = key,
+                createdAt = System.currentTimeMillis()
+            ),
+            result.ingredients.map { it.copy(id = 0, recipeId = 0) }
+        )
+        val saved = photoUrl?.takeIf { it.isNotBlank() }?.let { imageStore.saveFromUrl(it) }
+        if (saved != null) recipeDao.setThumbnail(id, saved) else ensureDishPhoto(id)
+        recordTaste(TasteEvent.SAVED, id)
+        return id
+    }
+
+    /** Adds what a saved recipe still needs (given the pantry) to the shopping list. */
+    suspend fun addRecipeMissingToShopping(recipeId: Long): Int {
+        val detail = observeRecipeDetail(recipeId).first() ?: return 0
+        return addMissingToShoppingList(detail.pantryMatch, detail.data.recipe.titleAr)
+    }
+
+    /**
+     * Adds a full supermarket cart from the chef to the shopping list, grouped by store
+     * section. Non-Halal items are never added. Returns how many items were added.
+     */
+    suspend fun addCartToShopping(sections: List<CartSection>): Int {
+        var added = 0
+        for (section in sections) {
+            for (item in section.items) {
+                val sanitized = HalalSanitizer.sanitizeIngredient(item.nameAr)
+                if (HalalSanitizer.isExplicitlyNonHalal(sanitized.nameAr)) continue
+                addOrMergeShoppingItem(
+                    nameAr = sanitized.nameAr,
+                    normalizedKey = sanitized.normalizedKey,
+                    quantity = max(0.1, item.quantity),
+                    unit = item.unit.ifBlank { "حبة" },
+                    recipeId = null,
+                    recipeTitleAr = "قسم: ${section.sectionAr}",
+                    halalNote = sanitized.halalNote
+                )
+                added++
+            }
+        }
+        return added
+    }
+
+    /** Looks up an unknown ingredient or store item with Gemini. */
+    suspend fun lookupGroceryItem(query: String): GroceryLookup {
+        val settings = settingsStore.getSnapshot()
+        val result = geminiExtractor.lookupGroceryItem(settings.geminiApiKey, settings.geminiModel, query)
+        rememberWorkingModel(settings.geminiModel)
+        return result
+    }
+
+    // ---- Taste profile ("ملف ذائقتك") ----
+
+    /** Learns from something the user did with a recipe. Never fails the action itself. */
+    suspend fun recordTaste(event: TasteEvent, recipeId: Long) {
+        try {
+            val recipe = recipeDao.getRecipeById(recipeId) ?: return
+            val names = recipe.ingredients.map { it.nameAr }
+            settingsStore.updateTasteProfile { TasteProfiler.record(it, event, names, recipe.recipe.difficultyScore) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -263,7 +397,7 @@ class RecipeRepository(private val context: Context) {
             cookedCount = 0,
             isFavorite = false,
             thumbnailUri = source.recipe.thumbnailUri.takeIf { it.isNotBlank() }
-                ?.let { imageStore.duplicate(it) }.orEmpty(),
+                ?.let { if (RecipeImageStore.isNoPhoto(it)) it else imageStore.duplicate(it) }.orEmpty(),
             createdAt = System.currentTimeMillis()
         )
         return recipeDao.insertRecipeWithIngredients(copy, source.ingredients.map { it.copy(id = 0) })
@@ -424,6 +558,7 @@ class RecipeRepository(private val context: Context) {
                     mediaUris = listOfNotNull(uri),
                     sourcePostId = post.postId
                 )
+                recordTaste(TasteEvent.IMPORTED, id)
                 finalResults[post.postId] = Result.success(id)
             } catch (e: CancellationException) {
                 throw e
@@ -444,6 +579,7 @@ class RecipeRepository(private val context: Context) {
                 res.fold(
                     onSuccess = { extracted ->
                         val id = saveExtractedRecipe(extracted)
+                        recordTaste(TasteEvent.IMPORTED, id)
                         finalResults[postId] = Result.success(id)
                     },
                     onFailure = { err ->

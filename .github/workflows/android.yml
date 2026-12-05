@@ -18,12 +18,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # versionCode keeps rising with every run (offset 500 so it stays above the 1.4.x
-      # releases); versionName is 1.5.<run number>.
+      # versionCode keeps rising with every run (offset 600 so it stays above the 1.5.x
+      # releases); versionName is 1.6.<run number>.
       - name: Compute version
         run: |
-          echo "VERSION_CODE=$((500 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
-          echo "VERSION_NAME=1.5.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$((600 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=1.6.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Checkout repository
         uses: actions/checkout@v7

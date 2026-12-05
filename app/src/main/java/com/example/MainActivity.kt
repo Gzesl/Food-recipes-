@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Kitchen
+import androidx.compose.material.icons.filled.RestaurantMenu
+import androidx.compose.material.icons.outlined.RestaurantMenu
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SoupKitchen
@@ -57,11 +59,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import kotlinx.coroutines.delay
 import com.example.data.updater.UpdateCheckWorker
 import com.example.ui.ExtractionUiState
 import com.example.ui.MainViewModel
 import com.example.ui.PendingSharePayload
 import com.example.ui.components.AddRecipeBottomSheet
+import com.example.ui.screens.ChefScreen
 import com.example.ui.screens.CookNowScreen
 import com.example.ui.screens.PantryScreen
 import com.example.ui.screens.RecipeDetailScreen
@@ -76,6 +80,7 @@ object Routes {
     const val PANTRY = "pantry"
     const val SETTINGS = "settings"
     const val COOK_NOW = "cook_now"
+    const val CHEF = "chef"
     const val RECIPE_DETAIL = "recipe_detail/{recipeId}"
     fun recipeDetail(id: Long) = "recipe_detail/$id"
 }
@@ -186,6 +191,13 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val cookNowPantryIds by viewModel.pantryChoiceIds.collectAsStateWithLifecycle()
     val cookNowAssumeStaples by viewModel.cookNowAssumeStaples.collectAsStateWithLifecycle()
     val cookNowResult by viewModel.cookNowResult.collectAsStateWithLifecycle()
+    val tasteProfile by viewModel.tasteProfile.collectAsStateWithLifecycle()
+    val forYouRecipes by viewModel.forYouRecipes.collectAsStateWithLifecycle()
+    val catalogLookupBusy by viewModel.catalogLookupBusy.collectAsStateWithLifecycle()
+    val customCatalogItems by viewModel.customCatalogItems.collectAsStateWithLifecycle()
+    val chefMessages by viewModel.chefMessages.collectAsStateWithLifecycle()
+    val chefBusy by viewModel.chefBusy.collectAsStateWithLifecycle()
+    val chefError by viewModel.chefError.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -251,7 +263,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     }
     val currentRoute = navBackStackEntry?.destination?.route
     val showBottomBar = currentRoute in setOf(
-        Routes.RECIPES, Routes.COOK_NOW, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
+        Routes.RECIPES, Routes.COOK_NOW, Routes.CHEF, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
     )
 
     val tabs = listOf(
@@ -270,15 +282,22 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             testTag = "nav_tab_cook_now"
         ),
         NavTabItem(
+            route = Routes.CHEF,
+            label = "الشيف",
+            selectedIcon = Icons.Filled.RestaurantMenu,
+            unselectedIcon = Icons.Outlined.RestaurantMenu,
+            testTag = "nav_tab_chef"
+        ),
+        NavTabItem(
             route = Routes.SHOPPING,
-            label = "قائمة المقاضي",
+            label = "المقاضي",
             selectedIcon = Icons.Filled.ShoppingCart,
             unselectedIcon = Icons.Outlined.ShoppingCart,
             testTag = "nav_tab_shopping"
         ),
         NavTabItem(
             route = Routes.PANTRY,
-            label = "مخزون المطبخ",
+            label = "المخزون",
             selectedIcon = Icons.Filled.Kitchen,
             unselectedIcon = Icons.Outlined.Kitchen,
             testTag = "nav_tab_pantry"
@@ -321,7 +340,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                                     Icon(icon, contentDescription = tab.label)
                                 }
                             },
-                            label = { Text(tab.label) },
+                            label = { Text(tab.label, maxLines = 1, softWrap = false) },
+                            alwaysShowLabel = true,
                             modifier = Modifier.testTag(tab.testTag)
                         )
                     }
@@ -376,7 +396,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         savedSuggestionKeys = savedSuggestionKeys,
                         onSaveSuggestion = { id -> viewModel.saveSuggestionToMyRecipes(id) },
                         suggestionState = suggestionState,
-                        onGenerateSuggestions = viewModel::generateSuggestions,
+                        onGenerateSuggestions = { request -> viewModel.generateSuggestions(request) },
+                        forYouRecipes = forYouRecipes,
                         onOpenCookNow = {
                             navController.navigate(Routes.COOK_NOW) {
                                 popUpTo(Routes.RECIPES) { saveState = true }
@@ -401,6 +422,37 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onAddMissingToShopping = viewModel::addCookNowMissingToShopping,
                         onSuggestRecipes = {
                             viewModel.generateSuggestions()
+                        },
+                        avoidedIds = tasteProfile.avoided,
+                        onToggleAvoid = viewModel::toggleAvoidedIngredient,
+                        lookupBusy = catalogLookupBusy,
+                        onAddCustom = viewModel::addCustomIngredient,
+                        onRemoveCustom = viewModel::removeCustomIngredient,
+                        customItems = customCatalogItems
+                    )
+                }
+
+                composable(Routes.CHEF) {
+                    ChefScreen(
+                        messages = chefMessages,
+                        busy = chefBusy,
+                        error = chefError,
+                        hasApiKey = settings.geminiApiKey.isNotBlank(),
+                        onSend = viewModel::sendChefMessage,
+                        onRetry = viewModel::retryChef,
+                        onStop = viewModel::stopChef,
+                        onClear = viewModel::clearChat,
+                        onSaveRecipe = { messageId, index, addMissing ->
+                            viewModel.saveChefRecipe(messageId, index, addMissing)
+                        },
+                        onOpenRecipe = { id -> navController.navigate(Routes.recipeDetail(id)) },
+                        onAddCart = viewModel::addChefCartToShopping,
+                        onOpenSettings = {
+                            navController.navigate(Routes.SETTINGS) {
+                                popUpTo(Routes.RECIPES) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
                         }
                     )
                 }
@@ -445,7 +497,10 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onDownloadUpdate = viewModel::downloadAndInstallUpdate,
                         onCancelUpdateDownload = viewModel::cancelUpdateDownload,
                         onInstallUpdate = viewModel::installDownloadedUpdate,
-                        onOpenInstallPermission = viewModel::openInstallPermissionSettings
+                        onOpenInstallPermission = viewModel::openInstallPermissionSettings,
+                        tasteProfile = tasteProfile,
+                        onToggleAvoided = viewModel::toggleAvoidedIngredient,
+                        onResetTaste = viewModel::resetTasteProfile
                     )
                 }
 
@@ -454,6 +509,12 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                     arguments = listOf(navArgument("recipeId") { type = NavType.LongType })
                 ) { entry ->
                     val recipeId = entry.arguments?.getLong("recipeId") ?: 0L
+                    // Local taste learning: opening a recipe, then staying long enough to read it.
+                    LaunchedEffect(recipeId) {
+                        viewModel.onRecipeOpened(recipeId)
+                        delay(20_000)
+                        viewModel.onRecipeReadFully(recipeId)
+                    }
                     val detail by viewModel.observeRecipeDetail(recipeId)
                         .collectAsStateWithLifecycle(initialValue = null)
 
