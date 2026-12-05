@@ -235,13 +235,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _extractionState.value = ExtractionUiState.Extracting(
                 if (mediaUris.isNotEmpty()) {
-                    "جاري قراءة النصوص داخل الفيديو/الصور واستخراج الوصفة الحلال..."
+                    "جاري تجهيز الفيديو/الصور…"
                 } else {
                     "جاري جلب بيانات الرابط وقراءة الوصفة بالذكاء الاصطناعي..."
                 }
             )
             try {
-                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris)
+                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris) { message ->
+                    _extractionState.value = ExtractionUiState.Extracting(message)
+                }
                 val savedTitle = allRecipes.value.firstOrNull { it.data.recipe.id == id }?.data?.recipe?.titleAr
                     ?: "الوصفة الجديدة"
                 _extractionState.value = ExtractionUiState.Success(id, savedTitle)

@@ -59,6 +59,18 @@ class DomainLogicUnitTest {
     }
 
     @Test
+    fun halalReplacementsAddNoExtraIngredientsAndStayOnShoppingList() {
+        listOf("mirin", "sake", "white wine", "beer", "rum", "pork", "bacon", "ham", "lard", "gelatin")
+            .map { HalalSanitizer.sanitizeIngredient(it).nameAr }
+            .forEach { replacement ->
+                assertFalse(replacement, replacement.contains("زنجبيل"))
+                assertFalse(replacement, replacement.contains("عصير عنب"))
+                // A replacement must never be filtered out of the shopping list as non-Halal.
+                assertFalse(replacement, HalalSanitizer.isExplicitlyNonHalal(replacement))
+            }
+    }
+
+    @Test
     fun halalSanitizerLeavesHalalLookalikesAlone() {
         listOf(
             "صدر ديك رومي", "عجينة مختمرة", "خميرة فورية", "turkey bacon", "ginger ale",
@@ -179,6 +191,7 @@ class DomainLogicUnitTest {
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.9"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.12"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.1.5", "1.0.3"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.2.7", "1.1.5"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }

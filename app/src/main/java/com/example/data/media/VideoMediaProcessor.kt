@@ -12,27 +12,68 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
 
+/** Media for the model: either inline base64 data or a Gemini File API [fileUri]. */
 data class MediaAttachment(
     val mimeType: String,
-    val base64Data: String,
-    val label: String = ""
-)
+    val base64Data: String = "",
+    val label: String = "",
+    val fileUri: String? = null
+) {
+    val hasSound: Boolean get() = mimeType.startsWith("video/") || mimeType.startsWith("audio/")
+}
+
+enum class MediaKind { VIDEO, AUDIO, IMAGE, UNKNOWN }
+
+data class MediaInfo(val kind: MediaKind, val mimeType: String, val sizeBytes: Long)
 
 class VideoMediaProcessor(private val context: Context) {
 
-    /**
-     * Converts a shared/picked file into attachments for the model. Short videos are sent
-     * whole when [allowInlineVideo] is set so speech and every on-screen caption can be read;
-     * longer videos fall back to evenly spaced keyframes.
-     */
-    suspend fun processUri(uri: Uri, allowInlineVideo: Boolean = false): List<MediaAttachment> = withContext(Dispatchers.IO) {
+    fun describe(uri: Uri): MediaInfo {
+        val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+        val path = uri.toString().lowercase()
+        val size = try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+        val kind = when {
+            mime.startsWith("video/") || VIDEO_EXTENSIONS.any { path.endsWith(it) } -> MediaKind.VIDEO
+            mime.startsWith("audio/") || AUDIO_EXTENSIONS.any { path.endsWith(it) } -> MediaKind.AUDIO
+            mime.startsWith("image/") || IMAGE_EXTENSIONS.any { path.endsWith(it) } -> MediaKind.IMAGE
+            else -> MediaKind.UNKNOWN
+        }
+        val resolvedMime = when {
+            mime.isNotBlank() && mime != "application/octet-stream" -> mime
+            kind == MediaKind.VIDEO -> "video/mp4"
+            kind == MediaKind.AUDIO -> if (path.endsWith(".ogg") || path.endsWith(".oga")) "audio/ogg" else "audio/mpeg"
+            else -> "image/jpeg"
+        }
+        return MediaInfo(kind, resolvedMime, size)
+    }
+
+    /** Small videos/audio are sent inline; returns null when the file is too large for that. */
+    fun encodeInlineIfSmall(uri: Uri, info: MediaInfo): MediaAttachment? = try {
+        if (info.sizeBytes in 1..MAX_INLINE_VIDEO_BYTES) {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let {
+                MediaAttachment(
+                    mimeType = info.mimeType,
+                    base64Data = Base64.encodeToString(it, Base64.NO_WRAP),
+                    label = if (info.kind == MediaKind.AUDIO) "المقطع الصوتي كاملاً" else "الفيديو كاملاً"
+                )
+            }
+        } else null
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Images are re-encoded; videos become evenly spaced keyframes (no sound). */
+    suspend fun processUri(uri: Uri): List<MediaAttachment> = withContext(Dispatchers.IO) {
         val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
         val pathHint = uri.toString().lowercase()
         return@withContext when {
             mime.startsWith("video/") || pathHint.endsWith(".mp4") || pathHint.endsWith(".mov") ||
                 pathHint.endsWith(".mkv") || pathHint.endsWith(".webm") -> {
-                val inline = if (allowInlineVideo) encodeWholeVideo(uri, mime) else null
-                inline?.let { listOf(it) } ?: extractVideoKeyframes(uri)
+                extractVideoKeyframes(uri)
             }
             mime.startsWith("image/") || pathHint.endsWith(".jpg") || pathHint.endsWith(".jpeg") ||
                 pathHint.endsWith(".png") || pathHint.endsWith(".webp") -> {
@@ -43,22 +84,6 @@ class VideoMediaProcessor(private val context: Context) {
                 encodeImageUri(uri)?.let { listOf(it) } ?: extractVideoKeyframes(uri)
             }
         }
-    }
-
-    private fun encodeWholeVideo(uri: Uri, mime: String): MediaAttachment? = try {
-        val size = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-        if (size in 1..MAX_INLINE_VIDEO_BYTES) {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            bytes?.let {
-                MediaAttachment(
-                    mimeType = mime.takeIf { m -> m.startsWith("video/") } ?: "video/mp4",
-                    base64Data = Base64.encodeToString(it, Base64.NO_WRAP),
-                    label = "الفيديو كاملاً"
-                )
-            }
-        } else null
-    } catch (_: Exception) {
-        null
     }
 
     suspend fun extractVideoKeyframes(uri: Uri, maxFrames: Int = 8): List<MediaAttachment> =
@@ -181,5 +206,8 @@ class VideoMediaProcessor(private val context: Context) {
     companion object {
         /** Inline request data is limited to ~20 MB after base64 encoding. */
         private const val MAX_INLINE_VIDEO_BYTES = 8L * 1024 * 1024
+        private val VIDEO_EXTENSIONS = listOf(".mp4", ".mov", ".mkv", ".webm", ".3gp", ".m4v")
+        private val AUDIO_EXTENSIONS = listOf(".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac")
+        private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".heic")
     }
 }

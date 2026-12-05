@@ -78,36 +78,49 @@ class GeminiRecipeExtractor(
         val combinedText = buildString {
             if (linkContext != null) appendLine(linkContext.toPromptSummary())
             if (rawText.isNotBlank()) appendLine("النص أو الرابط المدخل:\n$rawText")
-            if (mediaAttachments.any { it.mimeType.startsWith("video/") }) {
-                appendLine("ملاحظة: الفيديو مرفق كاملاً. استمع إلى الكلام المنطوق واقرأ كل نص يظهر على الشاشة بأي لغة، واستخرج المكونات والخطوات بدقة.")
+            if (mediaAttachments.any { it.hasSound }) {
+                appendLine(
+                    "الملف المرفق فيديو/مقطع صوتي كامل مع الصوت. ابدأ بالاستماع إلى كل ما يُقال من أوله إلى آخره " +
+                        "وانسخه حرفياً بلغته الأصلية في spokenTranscript، ثم اقرأ كل نص يظهر على الشاشة في onScreenText، " +
+                        "ثم استخرج الوصفة من هذين المصدرين فقط."
+                )
             } else if (mediaAttachments.isNotEmpty()) {
-                appendLine("ملاحظة: مرفق ${mediaAttachments.size} صور/إطارات من الفيديو. اقرأ كل نص مكتوب على الشاشة بأي لغة (OCR) واستخرج المكونات والخطوات بدقة.")
+                appendLine(
+                    "مرفق ${mediaAttachments.size} صور/إطارات بدون صوت. اقرأ كل نص يظهر فيها بأي لغة في onScreenText، " +
+                        "واترك spokenTranscript فارغاً."
+                )
             }
         }.trim()
 
         val systemInstruction = buildSystemPrompt()
         val userPrompt = """
-حلّل المحتوى التالي (فيديو/صور/رابط/نص بأي لغة كانت: يابانية، كورية، إنجليزية، عربية، تركية، إلخ) واستخرج وصفة طبخ عربية متكاملة ومضبوطة المقادير وفق القواعد الحلال الصارمة:
+استخرج وصفة الطبخ الموجودة في هذا المحتوى تحديداً (قد يكون بأي لغة) واكتبها بالعربية، ملتزماً بالمكونات والمقادير والخطوات المذكورة فيه فقط:
 
 $combinedText
         """.trimIndent()
 
         val youtubeUrl = linkContext?.url?.takeIf { linkContext.platform == "YouTube" }
 
+        // Media goes before the text prompt, as recommended for multimodal requests.
         fun buildParts(includeYoutube: Boolean) = JSONArray().apply {
             if (includeYoutube && youtubeUrl != null) {
                 // Gemini can watch public YouTube videos directly (audio + on-screen text).
                 put(JSONObject().put("file_data", JSONObject().put("file_uri", youtubeUrl)))
             }
-            put(JSONObject().put("text", userPrompt))
             mediaAttachments.take(10).forEach { att ->
-                put(JSONObject().apply {
-                    put("inline_data", JSONObject().apply {
+                if (att.fileUri != null) {
+                    put(JSONObject().put("file_data", JSONObject().apply {
+                        put("mime_type", att.mimeType)
+                        put("file_uri", att.fileUri)
+                    }))
+                } else {
+                    put(JSONObject().put("inline_data", JSONObject().apply {
                         put("mime_type", att.mimeType)
                         put("data", att.base64Data)
-                    })
-                })
+                    }))
+                }
             }
+            put(JSONObject().put("text", userPrompt))
         }
 
         fun buildPayload(includeYoutube: Boolean) = JSONObject().apply {
@@ -121,8 +134,7 @@ $combinedText
             put("generationConfig", JSONObject().apply {
                 put("responseMimeType", "application/json")
                 put("responseSchema", singleRecipeSchema())
-                put("maxOutputTokens", 4096)
-                put("temperature", 0.2)
+                put("maxOutputTokens", 16384)
             })
         }
 
@@ -209,8 +221,7 @@ $enrichedPostsText
             put("generationConfig", JSONObject().apply {
                 put("responseMimeType", "application/json")
                 put("responseSchema", batchRecipesSchema())
-                put("maxOutputTokens", 8192)
-                put("temperature", 0.2)
+                put("maxOutputTokens", 16384)
             })
         }
 
@@ -399,7 +410,7 @@ $enrichedPostsText
         val cookMinutes = json.optInt("cookTimeMinutes", 15).coerceAtLeast(0)
         val totalMinutes = maxOf(1, prepMinutes + cookMinutes)
         val servings = json.optInt("servings", 2).coerceAtLeast(1)
-        val extractedVisualText = json.optString("extractedVisualText", "").trim()
+        val extractedVisualText = buildVerificationText(json)
 
         val substitutionsList = mutableListOf<HalalSubstitutionRecord>()
         val subsArray = json.optJSONArray("halalSubstitutions") ?: JSONArray()
@@ -514,22 +525,50 @@ $enrichedPostsText
     }
 
     private fun buildSystemPrompt(): String = """
-أنت طاهٍ خبير ومترجم طعام دقيق ومتخصص في المطبخ الحلال.
-مهمتك:
-1. قراءة كل النصوص الموجودة داخل الصور أو إطارات الفيديو المرفقة (النص الظاهر على الشاشة / OCR / الترجمات المطبوعة) بالإضافة إلى وصف المنشور أو الترجمة أو الرابط، مهما كانت اللغة الأصلية (يابانية، كورية، صينية، إنجليزية، فرنسية، تركية، إسبانية، عربية، إلخ).
-2. إخراج الوصفة بالكامل باللغة العربية الفصحى الواضحة والطبيعية المناسبة للمطبخ العربي.
-3. الالتزام الصارم بقواعد الحلال:
-   - اكتشف فوراً أي مكون محرّم أو غير حلال في أي لغة مثل: لحم الخنزير (pork, 豚肉, 돼지고기)، البيكون أو البانشيتا أو البروشوتو أو الهام، شحم الخنزير (lard)، الجيلاتين غير الحلال، الميرين (mirin / みりん / 맛술)، الساكي (sake / 清酒 / 料理酒)، نبيذ الطبخ أو النبيذ الأحمر/الأبيض أو شاوشينغ، البيرة، الروم، البراندي، أو أي كحول أو مسكر.
-   - استبدلها تلقائياً في قائمة المكونات وفي خطوات التحضير معاً بأفضل بديل حلال مناسب لطعم الطبق (مثل: بيكون بقري/ديك رومي حلال، سمن أو زيت نباتي، بديل ميرين خالٍ من الكحول من عصير عنب أبيض وخل أرز، مرق حلال مع قطرة خل أو ليمون بدلاً من الساكي/النبيذ، ماء غازي بدلاً من البيرة، جيلاتين بقري حلال أو أجار أجار).
-   - سجّل كل عملية استبدال بوضوح في مصفوفة `halalSubstitutions` وأضف `halalNote` على المكون المستبدل.
-4. إذا كان الفيديو صامتاً أو كانت التفاصيل شحيحة، استخدم السياق المرئي المتاح وحدد مقادير تقريبية معقولة مع تفعيل `isEstimated = true` و`hasEstimatedQuantities = true` ليراجعها المستخدم.
-5. قيّم درجة الصعوبة من 1 إلى 10 (`difficultyScore`):
-   - 1-2: سهل جداً
-   - 3-4: سهل
-   - 5-7: متوسط
-   - 8-10: صعب
-6. وحّد الوحدات العربية قدر الإمكان: جم، كجم، مل، لتر، كوب، ملعقة كبيرة، ملعقة صغيرة، حبة، فص، رشة، علبة، حزمة.
+أنت مساعد مطبخ دقيق يستخرج الوصفة كما وردت في المصدر بالضبط، ثم يكتبها بعربية طبيعية واضحة.
+
+مصادر المعلومات المسموح بها فقط:
+- الكلام المنطوق في الفيديو أو المقطع الصوتي.
+- النص الظاهر على الشاشة أو الصور (عناوين، ترجمات مطبوعة، ملصقات، قوائم مكونات).
+- نص المنشور أو وصف الرابط أو ترجمته المرفقة.
+
+خطوات العمل:
+1. إن وُجد صوت: استمع إلى الصوت كاملاً وانسخ كل ما يُقال عن الوصفة بلغته الأصلية في `spokenTranscript`. إن لم يكن هناك كلام فاتركه فارغاً.
+2. انسخ كل نص ظاهر على الشاشة أو في الصور في `onScreenText`.
+3. استخرج المكونات والمقادير والخطوات من هذه المصادر فقط، وترجمها إلى العربية.
+
+قواعد صارمة:
+- لا تُضف أي مكون لم يُذكر في الصوت ولم يظهر على الشاشة أو في النص. لا تُكمل الوصفة من معرفتك العامة ولا تقترح مكونات "شائعة" لهذا الطبق.
+- إذا ظهر مكون بوضوح في الفيديو دون ذكر اسمه أو مقداره، اكتبه مع `isEstimated = true`، ولا تخمّن مكونات لم تظهر.
+- إذا لم يُذكر المقدار، ضع تقديراً معقولاً للمكون المذكور فقط مع `isEstimated = true` و`hasEstimatedQuantities = true`.
+- رتّب الخطوات كما تحدث في المصدر.
+- إذا لم يحتوِ المصدر على وصفة طبخ، اكتب ذلك في `summaryAr` ولا تخترع وصفة.
+
+قواعد الحلال:
+- إذا ذُكر فعلاً في المصدر مكون غير حلال (لحم خنزير أو مشتقاته مثل البيكون والهام وشحم الخنزير، أو كحول مثل الميرين والساكي ونبيذ الطبخ والبيرة والمشروبات الكحولية، أو جيلاتين غير معروف المصدر)، استبدله ببديل حلال بسيط ومناسب للطبق، في المكونات وفي الخطوات معاً.
+- سجّل كل استبدال في `halalSubstitutions` وضع `halalNote` على المكون المستبدل.
+- لا تُضف بدائل ولا مكونات لمواد غير موجودة أصلاً في المصدر.
+
+التقييم والوحدات:
+- `difficultyScore` من 1 إلى 10 (1-2 سهل جداً، 3-4 سهل، 5-7 متوسط، 8-10 صعب).
+- استخدم الوحدات: جم، كجم، مل، لتر، كوب، ملعقة كبيرة، ملعقة صغيرة، حبة، فص، رشة، علبة، حزمة.
     """.trimIndent()
+
+    /** What was heard and read, shown to the user so they can check the extraction. */
+    private fun buildVerificationText(json: JSONObject): String {
+        val spoken = json.optString("spokenTranscript", "").trim()
+        val onScreen = json.optString("onScreenText", "").trim()
+            .ifBlank { json.optString("extractedVisualText", "").trim() }
+        return buildString {
+            if (spoken.isNotBlank()) {
+                append("🎙️ الكلام المنطوق في الفيديو:\n").append(spoken)
+            }
+            if (onScreen.isNotBlank()) {
+                if (isNotEmpty()) append("\n\n")
+                append("📝 النص الظاهر على الشاشة:\n").append(onScreen)
+            }
+        }
+    }
 
     private fun recipePropertiesMap(): Map<String, JSONObject> = mapOf(
         "titleAr" to JSONObject().put("type", "STRING"),
@@ -541,7 +580,8 @@ $enrichedPostsText
         "cookTimeMinutes" to JSONObject().put("type", "INTEGER"),
         "servings" to JSONObject().put("type", "INTEGER"),
         "hasEstimatedQuantities" to JSONObject().put("type", "BOOLEAN"),
-        "extractedVisualText" to JSONObject().put("type", "STRING"),
+        "spokenTranscript" to JSONObject().put("type", "STRING"),
+        "onScreenText" to JSONObject().put("type", "STRING"),
         "halalSubstitutions" to JSONObject().apply {
             put("type", "ARRAY")
             put("items", JSONObject().apply {
@@ -580,7 +620,9 @@ $enrichedPostsText
         return JSONObject().apply {
             put("type", "OBJECT")
             put("properties", props)
-            put("required", JSONArray(listOf("titleAr", "difficultyScore", "prepTimeMinutes", "cookTimeMinutes", "ingredients", "steps")))
+            put("required", JSONArray(listOf("spokenTranscript", "onScreenText", "titleAr", "difficultyScore", "prepTimeMinutes", "cookTimeMinutes", "ingredients", "steps")))
+            // Transcribe first, so the recipe fields are written from what was heard and read.
+            put("propertyOrdering", JSONArray(RECIPE_PROPERTY_ORDER))
         }
     }
 
@@ -599,6 +641,7 @@ $enrichedPostsText
                         put("type", "OBJECT")
                         put("properties", itemProps)
                         put("required", JSONArray(listOf("postId", "isRecipe", "titleAr", "difficultyScore", "ingredients", "steps")))
+                        put("propertyOrdering", JSONArray(listOf("postId", "isRecipe") + RECIPE_PROPERTY_ORDER))
                     })
                 })
             })
@@ -616,6 +659,12 @@ class GeminiApiException(
     /** Busy or retired models are worth retrying elsewhere; a bad key or bad request is not. */
     val canTryAnotherModel: Boolean get() = isTransient || isModelUnavailable
 }
+
+private val RECIPE_PROPERTY_ORDER = listOf(
+    "spokenTranscript", "onScreenText", "sourceLanguage", "sourcePlatform", "titleAr", "summaryAr",
+    "ingredients", "steps", "halalSubstitutions", "hasEstimatedQuantities", "difficultyScore",
+    "prepTimeMinutes", "cookTimeMinutes", "servings"
+)
 
 private val MODEL_UNAVAILABLE_HINTS = listOf(
     "no longer available", "is not found", "not supported for generateContent", "deprecated", "retired"

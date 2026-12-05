@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -392,7 +393,7 @@ fun RecipeDetailScreen(
                     }
                 }
 
-                // Extracted visual / OCR text card
+                // What was heard (audio transcript) and read (on-screen text), for verification
                 if (recipe.extractedVisualText.isNotBlank()) {
                     item {
                         Surface(
@@ -417,13 +418,22 @@ fun RecipeDetailScreen(
                                         )
                                     }
                                 }
-                                AnimatedVisibility(visible = showVisualText) {
+                                if (!showVisualText) {
                                     Text(
-                                        text = recipe.extractedVisualText,
+                                        text = "اضغط لعرض ما سُمع وقُرئ من الفيديو والتحقق من المكونات",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(top = 6.dp)
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                                AnimatedVisibility(visible = showVisualText) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = recipe.extractedVisualText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(top = 6.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
