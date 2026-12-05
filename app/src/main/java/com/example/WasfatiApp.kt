@@ -21,7 +21,9 @@ class WasfatiApp : Application() {
         repository = RecipeRepository(this)
         UpdateCheckWorker.ensureChannel(this)
         appScope.launch {
-            val settings = SettingsStore(this@WasfatiApp).getSnapshot()
+            val store = SettingsStore(this@WasfatiApp)
+            store.migrateRetiredGeminiModel()
+            val settings = store.getSnapshot()
             runCatching {
                 UpdateCheckWorker.schedulePeriodicChecks(this@WasfatiApp, settings.periodicUpdateEnabled)
             }

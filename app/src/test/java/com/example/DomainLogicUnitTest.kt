@@ -4,6 +4,7 @@ import com.example.data.local.PantryItemEntity
 import com.example.data.local.RecipeEntity
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.RecipeWithIngredients
+import com.example.data.preferences.AppSettings
 import com.example.data.updater.GitHubUpdater
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
@@ -160,12 +161,24 @@ class DomainLogicUnitTest {
     }
 
     @Test
+    fun retiredGeminiModelsAreReplacedWithTheNewDefault() {
+        assertEquals("gemini-3.5-flash-lite", AppSettings.DEFAULT_GEMINI_MODEL)
+        assertEquals(AppSettings.DEFAULT_GEMINI_MODEL, AppSettings.effectiveModel("gemini-2.5-flash"))
+        assertEquals(AppSettings.DEFAULT_GEMINI_MODEL, AppSettings.effectiveModel("gemini-2.5-flash-lite"))
+        assertEquals(AppSettings.DEFAULT_GEMINI_MODEL, AppSettings.effectiveModel(" "))
+        assertEquals(AppSettings.DEFAULT_GEMINI_MODEL, AppSettings.effectiveModel(null))
+        assertEquals("gemini-3.5-flash", AppSettings.effectiveModel("gemini-3.5-flash"))
+        assertTrue(AppSettings.FALLBACK_GEMINI_MODELS.none { AppSettings.isRetiredModel(it) })
+    }
+
+    @Test
     fun githubUpdaterComparesSemanticVersionsCorrectly() {
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.1", "1.0.0"))
         assertTrue(GitHubUpdater.isNewerVersion("v2.0.0", "1.9.9"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.0.12", "1.0.0"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.9"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.12"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.1.5", "1.0.3"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }

@@ -179,7 +179,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro").forEach { m ->
+                        (AppSettings.SELECTABLE_GEMINI_MODELS + modelInput).distinct().forEach { m ->
                             FilterChip(
                                 selected = modelInput == m,
                                 onClick = { modelInput = m },
