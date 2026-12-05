@@ -162,6 +162,7 @@ $combinedText
         val sourceUrl = linkContext?.url ?: ""
 
         return@withContext parseRecipeJson(
+            sourceText = combinedText,
             json = json,
             defaultPlatform = platform,
             sourceUrl = sourceUrl,
@@ -182,10 +183,10 @@ $combinedText
         if (posts.isEmpty()) return@withContext results
 
         // Add page metadata (title, description, captions) for posts that link to a video.
-        val enrichedPostsText = buildString {
-            posts.forEachIndexed { idx, post ->
-                appendLine("=== منشور رقم ${idx + 1} | postId=${post.postId} ===")
-                if (post.date.isNotBlank()) appendLine("التاريخ: ${post.date}")
+        // Each post's own text is kept to check Halal substitutions against it later.
+        val postEvidence = linkedMapOf<String, String>()
+        for (post in posts) {
+            postEvidence[post.postId] = buildString {
                 if (post.rawText.isNotBlank()) appendLine("النص: ${post.rawText.take(1500)}")
                 if (post.mediaHint.isNotBlank()) appendLine("مرفق وسائط: ${post.mediaHint}")
                 post.urls.take(2).forEach { url ->
@@ -202,6 +203,13 @@ $combinedText
                         appendLine("رابط: $url")
                     }
                 }
+            }
+        }
+        val enrichedPostsText = buildString {
+            posts.forEachIndexed { idx, post ->
+                appendLine("=== منشور رقم ${idx + 1} | postId=${post.postId} ===")
+                if (post.date.isNotBlank()) appendLine("التاريخ: ${post.date}")
+                append(postEvidence[post.postId].orEmpty())
                 appendLine()
             }
         }
@@ -252,6 +260,7 @@ $enrichedPostsText
                     "Telegram"
                 }
                 val parsed = parseRecipeJson(
+                    sourceText = postEvidence[postId].orEmpty(),
                     json = item,
                     defaultPlatform = platform,
                     sourceUrl = url,
@@ -401,7 +410,8 @@ $enrichedPostsText
         json: JSONObject,
         defaultPlatform: String,
         sourceUrl: String,
-        sourcePostId: String
+        sourcePostId: String,
+        sourceText: String
     ): ExtractedRecipeResult {
         val titleAr = json.optString("titleAr").ifBlank { "وصفة مستخرجة" }.trim()
         val summaryAr = json.optString("summaryAr").trim()
@@ -419,6 +429,28 @@ $enrichedPostsText
         val servings = json.optInt("servings", 2).coerceAtLeast(1)
         val extractedVisualText = buildVerificationText(json)
 
+        // What the source really contains: spoken words, on-screen text and post/caption text.
+        // A non-Halal item is only reported (and substituted) if it is found here.
+        val evidence = listOf(
+            sourceText,
+            json.optString("spokenTranscript", ""),
+            json.optString("onScreenText", ""),
+            json.optString("extractedVisualText", "")
+        ).filter { it.isNotBlank() }.joinToString("\n")
+        val canVerify = evidence.isNotBlank()
+        fun isInSource(item: String) = !canVerify || HalalSanitizer.isGroundedIn(item, evidence)
+
+        val ingArray = json.optJSONArray("ingredients") ?: JSONArray()
+        val stepsArray = json.optJSONArray("steps") ?: JSONArray()
+        // Used to pick a fitting replacement, e.g. sparkling water for beer batter.
+        val dishContext = buildString {
+            append(titleAr).append(' ').append(summaryAr).append(' ')
+            for (i in 0 until stepsArray.length()) append(stepsArray.optString(i)).append(' ')
+            for (i in 0 until ingArray.length()) {
+                append(ingArray.optJSONObject(i)?.optString("nameAr").orEmpty()).append(' ')
+            }
+        }
+
         val substitutionsList = mutableListOf<HalalSubstitutionRecord>()
         val subsArray = json.optJSONArray("halalSubstitutions") ?: JSONArray()
         for (i in 0 until subsArray.length()) {
@@ -426,7 +458,8 @@ $enrichedPostsText
             val orig = s.optString("originalItem").trim()
             val repl = s.optString("halalReplacement").trim()
             val reason = s.optString("reasonAr").trim()
-            if (orig.isNotBlank() && repl.isNotBlank()) {
+            // Drop substitutions for items that never appeared in the source.
+            if (orig.isNotBlank() && repl.isNotBlank() && isInSource(orig)) {
                 substitutionsList.add(HalalSubstitutionRecord(orig, repl, reason))
             }
         }
@@ -434,13 +467,18 @@ $enrichedPostsText
         // Ingredients go through HalalSanitizer as well, in case the model missed a substitution.
         var anyEstimated = json.optBoolean("hasEstimatedQuantities", false)
         val ingredients = mutableListOf<RecipeIngredientEntity>()
-        val ingArray = json.optJSONArray("ingredients") ?: JSONArray()
         for (i in 0 until ingArray.length()) {
             val obj = ingArray.optJSONObject(i) ?: continue
             val rawName = obj.optString("nameAr").trim()
             if (rawName.isBlank()) continue
-            val rawNote = obj.optString("halalNote", "").trim()
-            val sanitized = HalalSanitizer.sanitizeIngredient(rawName, rawNote)
+            val nonHalalName = HalalSanitizer.isExplicitlyNonHalal(rawName)
+            // A non-Halal ingredient the source never mentioned was invented: leave it out.
+            if (nonHalalName && !isInSource(rawName)) continue
+            // A note such as "بديل عن البيرة" is only kept if the source had beer.
+            val rawNote = obj.optString("halalNote", "").trim().let { note ->
+                if (note.isNotBlank() && HalalSanitizer.isExplicitlyNonHalal(note) && !isInSource(note)) "" else note
+            }
+            val sanitized = HalalSanitizer.sanitizeIngredient(rawName, rawNote, dishContext)
             if (sanitized.substitution != null) {
                 substitutionsList.add(sanitized.substitution)
             }
@@ -463,14 +501,14 @@ $enrichedPostsText
             )
         }
 
-        // Steps are sanitized the same way so they never mention a replaced ingredient.
+        // Steps are sanitized the same way so they never mention a replaced ingredient;
+        // the change is only reported when the item was really in the source.
         val cleanSteps = mutableListOf<String>()
-        val stepsArray = json.optJSONArray("steps") ?: JSONArray()
         for (i in 0 until stepsArray.length()) {
             val stepRaw = stepsArray.optString(i).trim()
             if (stepRaw.isBlank()) continue
-            val (sanitizedStep, stepSubs) = HalalSanitizer.sanitizeStepText(stepRaw)
-            substitutionsList.addAll(stepSubs)
+            val (sanitizedStep, stepSubs) = HalalSanitizer.sanitizeStepText(stepRaw, dishContext)
+            substitutionsList.addAll(stepSubs.filter { isInSource(it.originalItem) })
             cleanSteps.add(sanitizedStep)
         }
 
@@ -552,9 +590,12 @@ $enrichedPostsText
 - إذا لم يحتوِ المصدر على وصفة طبخ، اكتب ذلك في `summaryAr` ولا تخترع وصفة.
 
 قواعد الحلال:
+- أولاً استخرج المكونات كما وردت في الصوت أو النص الظاهر أو نص المنشور، ثم طبّق الحلال عليها فقط.
 - إذا ذُكر فعلاً في المصدر مكون غير حلال (لحم خنزير أو مشتقاته مثل البيكون والهام وشحم الخنزير، أو كحول مثل الميرين والساكي ونبيذ الطبخ والبيرة والمشروبات الكحولية، أو جيلاتين غير معروف المصدر)، استبدله ببديل حلال بسيط ومناسب للطبق، في المكونات وفي الخطوات معاً.
-- سجّل كل استبدال في `halalSubstitutions` وضع `halalNote` على المكون المستبدل.
-- لا تُضف بدائل ولا مكونات لمواد غير موجودة أصلاً في المصدر.
+- البيرة: في خليط القلي أو العجين استبدلها بـ "مياه غازية"، وفي اليخنات والصلصات والتتبيلات استبدلها بـ "مرقة دجاج أو لحم حلال".
+- سجّل في `halalSubstitutions` فقط المواد التي ذُكرت فعلاً في `spokenTranscript` أو `onScreenText` أو نص المنشور، واكتب `originalItem` كما ورد في المصدر.
+- إذا لم يحتوِ المصدر على أي مكون غير حلال فاترك `halalSubstitutions` فارغة واترك `halalNote` فارغاً لكل المكونات.
+- لا تفترض وجود بيرة أو نبيذ أو خنزير لأن الطبق يُحضَّر بها عادةً في مطبخ ما. لا تُضف بدائل ولا ملاحظات حلال لمواد غير موجودة أصلاً في المصدر.
 
 التقييم والوحدات:
 - `difficultyScore` من 1 إلى 10 (1-2 سهل جداً، 3-4 سهل، 5-7 متوسط، 8-10 صعب).

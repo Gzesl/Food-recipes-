@@ -99,6 +99,42 @@ class DomainLogicUnitTest {
     }
 
     @Test
+    fun halalSanitizerDoesNotSeeBeerInLargeOrDoughWords() {
+        // "كبيرة" (large / tablespoon) used to be read as "ك" + "بيرة" (beer).
+        listOf(
+            "بصلة كبيرة", "ملعقة كبيرة زيت زيتون", "سخني مقلاة كبيرة",
+            "خمر العجين ساعة", "سكر مسكر", "виноград", "sale e pepe"
+        ).forEach { text ->
+            assertFalse(text, HalalSanitizer.isExplicitlyNonHalal(text))
+            assertNull(text, HalalSanitizer.sanitizeIngredient(text).substitution)
+            val (step, subs) = HalalSanitizer.sanitizeStepText(text)
+            assertEquals(text, step)
+            assertTrue(text, subs.isEmpty())
+        }
+    }
+
+    @Test
+    fun beerIsReplacedWithBrothOrSparklingWaterByDish() {
+        assertEquals("مياه غازية", HalalSanitizer.sanitizeIngredient("بيرة", dishContext = "خليط تمبورا مقرمش").nameAr)
+        assertEquals("مياه غازية", HalalSanitizer.sanitizeIngredient("beer", dishContext = "fish batter").nameAr)
+        assertTrue(HalalSanitizer.sanitizeIngredient("بيرة", dishContext = "يخنة لحم بقري").nameAr.startsWith("مرقة"))
+
+        val (step, subs) = HalalSanitizer.sanitizeStepText("صب البيرة في الخليط وقلّب", "خليط القلي")
+        assertEquals("صب مياه غازية في الخليط وقلّب", step)
+        assertEquals("مياه غازية", subs.single().halalReplacement)
+    }
+
+    @Test
+    fun nonHalalItemsMustAppearInTheSource() {
+        assertTrue(HalalSanitizer.isGroundedIn("بيرة", "Add one cup of beer to the batter"))
+        assertTrue(HalalSanitizer.isGroundedIn("بيرة", "una taza de cerveza"))
+        assertTrue(HalalSanitizer.isGroundedIn("لحم خنزير", "豚バラ肉 200g"))
+        assertFalse(HalalSanitizer.isGroundedIn("بيرة", "1 large onion, 1 tbsp oil, salt"))
+        assertFalse(HalalSanitizer.isGroundedIn("بديل عن البيرة", "بصلة كبيرة وملعقة كبيرة زيت"))
+        assertFalse(HalalSanitizer.isGroundedIn("بيرة", ""))
+    }
+
+    @Test
     fun ingredientNormalizerHandlesArabicAndUnits() {
         assertEquals(
             IngredientNormalizer.normalizeKey("صدور الدجاج الطازجة"),
@@ -194,6 +230,7 @@ class DomainLogicUnitTest {
         assertTrue(GitHubUpdater.isNewerVersion("v1.2.7", "1.1.5"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.3.12", "1.2.7"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.2.30", "1.3.1"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.4.10", "1.3.9"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }
