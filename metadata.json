@@ -1,0 +1,6 @@
+{
+  "name": "وصفتي الحلال",
+  "description": "تطبيق عربي متكامل لاستخراج الوصفات من الفيديوهات وقنوات تيليجرام بالذكاء الاصطناعي مع استبدال المكونات غير الحلال تلقائياً، وإدارة ذكية لمخزون المطبخ وقائمة المقاضي.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
