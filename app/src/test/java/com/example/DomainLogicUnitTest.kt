@@ -58,6 +58,34 @@ class DomainLogicUnitTest {
     }
 
     @Test
+    fun halalSanitizerLeavesHalalLookalikesAlone() {
+        listOf(
+            "صدر ديك رومي", "عجينة مختمرة", "خميرة فورية", "turkey bacon", "ginger ale",
+            "red wine vinegar", "beef gelatin", "hamburger buns", "ginger", "خل النبيذ الأحمر",
+            "non-alcoholic beer", "جيلاتين بقري"
+        ).forEach { name ->
+            assertNull(name, HalalSanitizer.sanitizeIngredient(name).substitution)
+            assertFalse(name, HalalSanitizer.isExplicitlyNonHalal(name))
+        }
+    }
+
+    @Test
+    fun halalSanitizerHandlesArabicPrefixesAndAsianScripts() {
+        assertNotNull(HalalSanitizer.sanitizeIngredient("لحم الخنزير المفروم").substitution)
+        assertNotNull(HalalSanitizer.sanitizeIngredient("豚バラ肉").substitution)
+        assertNotNull(HalalSanitizer.sanitizeIngredient("日本酒").substitution)
+
+        val (step, subs) = HalalSanitizer.sanitizeStepText("قلّب مع البيكون وبالنبيذ الأبيض")
+        assertEquals(2, subs.size)
+        assertFalse(step.contains("نبيذ"))
+        assertFalse(step.contains("بيكون"))
+
+        val (dough, doughSubs) = HalalSanitizer.sanitizeStepText("اترك العجين حتى يتخمر")
+        assertTrue(doughSubs.isEmpty())
+        assertEquals("اترك العجين حتى يتخمر", dough)
+    }
+
+    @Test
     fun ingredientNormalizerHandlesArabicAndUnits() {
         assertEquals(
             IngredientNormalizer.normalizeKey("صدور الدجاج الطازجة"),
@@ -136,6 +164,8 @@ class DomainLogicUnitTest {
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.1", "1.0.0"))
         assertTrue(GitHubUpdater.isNewerVersion("v2.0.0", "1.9.9"))
         assertTrue(GitHubUpdater.isNewerVersion("v1.0.0.12", "1.0.0"))
+        assertTrue(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.9"))
+        assertFalse(GitHubUpdater.isNewerVersion("v1.0.12", "1.0.12"))
         assertFalse(GitHubUpdater.isNewerVersion("v1.0.0", "1.0.0"))
         assertFalse(GitHubUpdater.isNewerVersion("v0.9.9", "1.0.0"))
     }

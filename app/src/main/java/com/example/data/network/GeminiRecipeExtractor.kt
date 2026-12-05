@@ -33,8 +33,8 @@ data class TelegramPostInput(
 class GeminiRecipeExtractor(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 ) {
 
@@ -51,7 +51,7 @@ class GeminiRecipeExtractor(
                         }))
                     }))
                     put("generationConfig", JSONObject().apply {
-                        put("maxOutputTokens", 32)
+                        put("maxOutputTokens", 512)
                     })
                 }
                 val text = executeGeminiCall(apiKey.trim(), model.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }, payload)
@@ -76,7 +76,9 @@ class GeminiRecipeExtractor(
         val combinedText = buildString {
             if (linkContext != null) appendLine(linkContext.toPromptSummary())
             if (rawText.isNotBlank()) appendLine("النص أو الرابط المدخل:\n$rawText")
-            if (mediaAttachments.isNotEmpty()) {
+            if (mediaAttachments.any { it.mimeType.startsWith("video/") }) {
+                appendLine("ملاحظة: الفيديو مرفق كاملاً. استمع إلى الكلام المنطوق واقرأ كل نص يظهر على الشاشة بأي لغة، واستخرج المكونات والخطوات بدقة.")
+            } else if (mediaAttachments.isNotEmpty()) {
                 appendLine("ملاحظة: مرفق ${mediaAttachments.size} صور/إطارات من الفيديو. اقرأ كل نص مكتوب على الشاشة بأي لغة (OCR) واستخرج المكونات والخطوات بدقة.")
             }
         }.trim()
@@ -88,9 +90,15 @@ class GeminiRecipeExtractor(
 $combinedText
         """.trimIndent()
 
-        val parts = JSONArray().apply {
+        val youtubeUrl = linkContext?.url?.takeIf { linkContext.platform == "YouTube" }
+
+        fun buildParts(includeYoutube: Boolean) = JSONArray().apply {
+            if (includeYoutube && youtubeUrl != null) {
+                // Gemini can watch public YouTube videos directly (audio + on-screen text).
+                put(JSONObject().put("file_data", JSONObject().put("file_uri", youtubeUrl)))
+            }
             put(JSONObject().put("text", userPrompt))
-            mediaAttachments.take(6).forEach { att ->
+            mediaAttachments.take(10).forEach { att ->
                 put(JSONObject().apply {
                     put("inline_data", JSONObject().apply {
                         put("mime_type", att.mimeType)
@@ -100,13 +108,13 @@ $combinedText
             }
         }
 
-        val payload = JSONObject().apply {
+        fun buildPayload(includeYoutube: Boolean) = JSONObject().apply {
             put("system_instruction", JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
             })
             put("contents", JSONArray().put(JSONObject().apply {
                 put("role", "user")
-                put("parts", parts)
+                put("parts", buildParts(includeYoutube))
             }))
             put("generationConfig", JSONObject().apply {
                 put("responseMimeType", "application/json")
@@ -116,7 +124,20 @@ $combinedText
             })
         }
 
-        val jsonText = executeWithFallback(apiKey.trim(), model, payload)
+        val jsonText = if (youtubeUrl != null) {
+            try {
+                executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = true))
+            } catch (e: GeminiApiException) {
+                // Private, age-restricted or unsupported videos: retry with page metadata only.
+                if (e.statusCode == 400) {
+                    executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = false))
+                } else {
+                    throw e
+                }
+            }
+        } else {
+            executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = false))
+        }
         val json = JSONObject(cleanJsonWrapper(jsonText))
 
         val platform = linkContext?.platform
@@ -143,7 +164,7 @@ $combinedText
         val results = linkedMapOf<String, Result<ExtractedRecipeResult>>()
         if (posts.isEmpty()) return@withContext results
 
-        // Enrich posts that have external video URLs with lightweight metadata when possible
+        // Add page metadata (title, description, captions) for posts that link to a video.
         val enrichedPostsText = buildString {
             posts.forEachIndexed { idx, post ->
                 appendLine("=== منشور رقم ${idx + 1} | postId=${post.postId} ===")
@@ -224,7 +245,7 @@ $enrichedPostsText
             }
         }
 
-        // Fill any missing posts
+        // Any post the model skipped is reported as failed.
         posts.forEach { p ->
             if (p.postId !in results) {
                 results[p.postId] = Result.failure(IllegalStateException("لم يُرجع النموذج وصفة لهذا المنشور"))
@@ -248,10 +269,11 @@ $enrichedPostsText
     }
 
     private fun executeGeminiCall(apiKey: String, model: String, payload: JSONObject): String {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
         val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val request = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", apiKey)
             .post(body)
             .build()
 
@@ -329,7 +351,7 @@ $enrichedPostsText
             }
         }
 
-        // Parse & sanitize ingredients through Layer 2 HalalSanitizer
+        // Ingredients go through HalalSanitizer as well, in case the model missed a substitution.
         var anyEstimated = json.optBoolean("hasEstimatedQuantities", false)
         val ingredients = mutableListOf<RecipeIngredientEntity>()
         val ingArray = json.optJSONArray("ingredients") ?: JSONArray()
@@ -361,7 +383,7 @@ $enrichedPostsText
             )
         }
 
-        // Parse & sanitize cooking steps
+        // Steps are sanitized the same way so they never mention a replaced ingredient.
         val cleanSteps = mutableListOf<String>()
         val stepsArray = json.optJSONArray("steps") ?: JSONArray()
         for (i in 0 until stepsArray.length()) {

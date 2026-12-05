@@ -96,7 +96,9 @@ class RecipeRepository(private val context: Context) {
 
         val attachments = mutableListOf<MediaAttachment>()
         for (uri in mediaUris.take(4)) {
-            attachments.addAll(mediaProcessor.processUri(uri))
+            // Only one whole video per request to stay within the inline size limit.
+            val allowInline = attachments.none { it.mimeType.startsWith("video/") }
+            attachments.addAll(mediaProcessor.processUri(uri, allowInlineVideo = allowInline))
         }
         if (attachments.isEmpty() && linkCtx?.thumbnailAttachment != null) {
             attachments.add(linkCtx.thumbnailAttachment)
@@ -133,7 +135,7 @@ class RecipeRepository(private val context: Context) {
         val toProcess = mutableListOf<TelegramPostInput>()
         val finalResults = linkedMapOf<String, Result<Long>>()
 
-        // Skip duplicates already imported into Room
+        // Skip posts that were already imported.
         for (post in posts) {
             val existingById = recipeDao.findBySourcePostId(post.postId)
             val existingByUrl = post.urls.firstOrNull()?.let { recipeDao.findBySourceUrl(it) }
@@ -148,7 +150,7 @@ class RecipeRepository(private val context: Context) {
 
         if (toProcess.isEmpty()) return finalResults
 
-        // Posts with local video/image attachments get multimodal extraction individually
+        // Posts with exported media files are extracted one by one with the media attached.
         val mediaPosts = toProcess.filter { post ->
             val fileName = post.mediaHint.substringAfterLast('/')
             fileName.isNotBlank() && fileName in mediaUriMap
@@ -314,10 +316,7 @@ class RecipeRepository(private val context: Context) {
         )
     }
 
-    /**
-     * Marks shopping item as "تم الشراء" and automatically adds/merges its quantity
-     * into Room Pantry Stock ("مخزون المطبخ").
-     */
+    /** "تم الشراء": marks the item bought and adds its quantity to the pantry. */
     suspend fun markShoppingItemPurchased(item: ShoppingItemEntity, purchased: Boolean = true) {
         shoppingDao.updateShoppingItem(item.copy(isPurchased = purchased))
         if (purchased) {
@@ -384,10 +383,7 @@ class RecipeRepository(private val context: Context) {
 
     suspend fun clearPurchasedShopping() = shoppingDao.clearPurchased()
 
-    /**
-     * Marks recipe "تم الطبخ": increments cookedCount and deducts used ingredient quantities
-     * from Room Pantry Stock so future recipes accurately reflect remaining inventory.
-     */
+    /** "تم الطبخ": increments the cooked count and deducts the used quantities from the pantry. */
     suspend fun markRecipeAsCooked(recipeId: Long): CookedDeductionSummary? {
         val recipeWithIng = recipeDao.getRecipeById(recipeId) ?: return null
         recipeDao.incrementCookedCount(recipeId)
