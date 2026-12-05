@@ -1,4 +1,4 @@
-name: Build and Release Signed Debug APK
+name: Build and Release APK
 
 on:
   push:
@@ -9,9 +9,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
+
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+      VERSION_NAME: 1.0.${{ github.run_number }}
 
     steps:
       - name: Checkout repository
@@ -27,49 +35,41 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Ensure debug.keystore exists for signing
+      - name: Restore signing keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkey -v -keystore debug.keystore \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::The DEBUG_KEYSTORE_BASE64 secret is not set. Every release must be signed with the same key, otherwise it cannot be installed over the previous version."
+            exit 1
           fi
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null
 
       - name: Make Gradle wrapper executable
-        run: chmod +x gradlew || true
+        run: chmod +x gradlew
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest
+        run: ./gradlew :app:testDebugUnitTest -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION_NAME"
 
-      - name: Build signed debug APK
-        run: ./gradlew :app:assembleDebug
+      - name: Build signed APK
+        run: ./gradlew :app:assembleDebug -PappVersionCode="$VERSION_CODE" -PappVersionName="$VERSION_NAME"
 
-      - name: Compute release tag and rename APK
-        id: meta
+      - name: Prepare release asset
         run: |
-          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG="v${VERSION_NAME}.${GITHUB_RUN_NUMBER}"
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          RELEASE_APK="app/build/outputs/apk/debug/wasfati-halal-${TAG}-debug.apk"
-          cp "$APK_PATH" "$RELEASE_APK"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          mkdir -p release
+          cp app/build/outputs/apk/debug/app-debug.apk release/app-debug.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "وصفتي الحلال ${{ steps.meta.outputs.tag }}"
+          tag_name: v${{ env.VERSION_NAME }}
+          name: وصفتي الحلال v${{ env.VERSION_NAME }}
+          target_commitish: ${{ github.sha }}
           body: |
-            إصدار تلقائي مبني من فرع `main`.
-            - تثبيت مباشر عبر تحميل ملف APK المرفق.
-          files: ${{ steps.meta.outputs.apk }}
+            الإصدار ${{ env.VERSION_NAME }} (versionCode ${{ env.VERSION_CODE }}).
+            يمكن تثبيته من داخل التطبيق عبر زر "البحث عن تحديث" أو بتحميل ملف app-debug.apk المرفق.
+          files: release/app-debug.apk
+          make_latest: true
           draft: false
           prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

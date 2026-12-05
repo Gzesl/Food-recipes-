@@ -22,7 +22,9 @@ class WasfatiApp : Application() {
         UpdateCheckWorker.ensureChannel(this)
         appScope.launch {
             val settings = SettingsStore(this@WasfatiApp).getSnapshot()
-            UpdateCheckWorker.schedulePeriodicChecks(this@WasfatiApp, settings.periodicUpdateEnabled)
+            runCatching {
+                UpdateCheckWorker.schedulePeriodicChecks(this@WasfatiApp, settings.periodicUpdateEnabled)
+            }
         }
     }
 }

@@ -12,7 +12,9 @@ import com.example.data.local.ShoppingItemEntity
 import com.example.data.preferences.AppSettings
 import com.example.data.repository.RecipeDisplayModel
 import com.example.data.repository.RecipeRepository
+import com.example.data.updater.ApkInstaller
 import com.example.data.updater.GitHubUpdater
+import com.example.data.updater.ReleaseInfo
 import com.example.data.updater.UpdateCheckResult
 import com.example.data.updater.UpdateCheckWorker
 import com.example.domain.RecipePantryMatch
@@ -79,7 +81,13 @@ sealed interface BulkImportUiState {
 sealed interface UpdateUiState {
     data object Idle : UpdateUiState
     data object Checking : UpdateUiState
-    data class ResultReady(val result: UpdateCheckResult) : UpdateUiState
+    data class UpToDate(val currentVersion: String) : UpdateUiState
+    data class Available(val release: ReleaseInfo) : UpdateUiState
+    /** [progress] is 0..1, or negative when the total size is unknown. */
+    data class Downloading(val release: ReleaseInfo, val progress: Float) : UpdateUiState
+    data class ReadyToInstall(val release: ReleaseInfo) : UpdateUiState
+    data class NeedsInstallPermission(val release: ReleaseInfo) : UpdateUiState
+    data class Error(val message: String, val release: ReleaseInfo? = null) : UpdateUiState
 }
 
 sealed interface ApiTestUiState {
@@ -105,7 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedFilter = MutableStateFlow(RecipeFilter.ALL)
     val selectedFilter: StateFlow<RecipeFilter> = _selectedFilter.asStateFlow()
 
-    // Default primary view strictly sorts easiest to hardest
+    // Recipes are listed easiest-first unless the user picks another order.
     private val _sortMode = MutableStateFlow(RecipeSortMode.EASIEST_FIRST)
     val sortMode: StateFlow<RecipeSortMode> = _sortMode.asStateFlow()
 
@@ -194,6 +202,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> =
         repository.settingsStore.settingsFlow
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
+    suspend fun settingsSnapshot(): AppSettings = repository.settingsStore.getSnapshot()
 
     fun observeRecipeDetail(recipeId: Long) = repository.observeRecipeDetail(recipeId)
 
@@ -294,7 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var failed = 0
             val errors = mutableListOf<String>()
 
-            // Process in chunks of 5 posts for fast, reliable batching of 150-200+ recipes
+            // Five posts per request keeps prompts small while still importing large exports quickly.
             val chunks = summary.posts.chunked(5)
             for (chunk in chunks) {
                 while (bulkPaused) {
@@ -339,7 +349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // If the entire API call fails (e.g. missing API key / auth error), abort early cleanly
+                    // A missing or rejected API key fails every chunk, so stop instead of retrying.
                     if (e.message?.contains("API", ignoreCase = true) == true &&
                         (e.message?.contains("مفتاح") == true || e.message?.contains("401") == true || e.message?.contains("403") == true)
                     ) {
@@ -353,7 +363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // Gentle throttle to stay friendly with Gemini rate limits on large 200+ imports
+                // Short pause between requests to stay under Gemini rate limits.
                 delay(350)
             }
 
@@ -500,30 +510,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveUpdateRepoSettings(owner: String, repo: String, periodicEnabled: Boolean) {
+    fun setPeriodicUpdatesEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            repository.settingsStore.saveUpdateRepoConfig(owner, repo, periodicEnabled)
-            UpdateCheckWorker.schedulePeriodicChecks(getApplication(), periodicEnabled)
-            _snackbarEvents.tryEmit("تم حفظ إعدادات التحديثات")
+            repository.settingsStore.setPeriodicUpdateEnabled(enabled)
+            UpdateCheckWorker.schedulePeriodicChecks(getApplication(), enabled)
         }
     }
 
-    fun checkForUpdatesNow(ownerOverride: String? = null, repoOverride: String? = null) {
+    fun markNotificationPermissionAsked() {
+        viewModelScope.launch { repository.settingsStore.markNotificationPermissionAsked() }
+    }
+
+    private val _openUpdateRequests = MutableStateFlow(false)
+    /** Set when the app is opened from the "update available" notification. */
+    val openUpdateRequests: StateFlow<Boolean> = _openUpdateRequests.asStateFlow()
+
+    fun requestOpenUpdate() {
+        _openUpdateRequests.value = true
+        checkForUpdatesNow()
+    }
+
+    fun consumeOpenUpdateRequest() {
+        _openUpdateRequests.value = false
+    }
+
+    private var downloadJob: Job? = null
+
+    fun checkForUpdatesNow() {
+        if (_updateState.value is UpdateUiState.Checking || _updateState.value is UpdateUiState.Downloading) return
         viewModelScope.launch {
             _updateState.value = UpdateUiState.Checking
-            val snap = repository.settingsStore.getSnapshot()
-            val owner = ownerOverride?.trim()?.ifBlank { snap.githubOwner } ?: snap.githubOwner
-            val repo = repoOverride?.trim()?.ifBlank { snap.githubRepo } ?: snap.githubRepo
-            val result = GitHubUpdater.checkLatestRelease(owner, repo)
-            if (result is UpdateCheckResult.UpdateAvailable) {
-                repository.settingsStore.recordUpdateCheck(
-                    result.release.tagName,
-                    result.release.apkDownloadUrl ?: result.release.htmlUrl
-                )
-            } else if (result is UpdateCheckResult.UpToDate) {
-                repository.settingsStore.recordUpdateCheck("", "")
+            _updateState.value = when (val result = GitHubUpdater.checkLatestRelease()) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    repository.settingsStore.recordUpdateCheck(result.release.tagName)
+                    UpdateUiState.Available(result.release)
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    repository.settingsStore.recordUpdateCheck("")
+                    ApkInstaller.clearDownloadedUpdate(getApplication())
+                    UpdateUiState.UpToDate(result.currentVersion)
+                }
+                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message)
             }
-            _updateState.value = UpdateUiState.ResultReady(result)
+        }
+    }
+
+    fun downloadAndInstallUpdate(release: ReleaseInfo) {
+        val url = release.apkDownloadUrl
+        if (url.isNullOrBlank()) {
+            _updateState.value = UpdateUiState.Error("لا يحتوي هذا الإصدار على ملف APK.", release)
+            return
+        }
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            _updateState.value = UpdateUiState.Downloading(release, 0f)
+            try {
+                ApkInstaller.download(getApplication(), url, release.apkSizeBytes) { p ->
+                    _updateState.value = UpdateUiState.Downloading(release, p)
+                }
+                _updateState.value = UpdateUiState.ReadyToInstall(release)
+                installDownloadedUpdate(release)
+            } catch (e: CancellationException) {
+                _updateState.value = UpdateUiState.Available(release)
+                throw e
+            } catch (e: Exception) {
+                _updateState.value = UpdateUiState.Error(
+                    e.localizedMessage ?: "تعذر تحميل التحديث.",
+                    release
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        downloadJob?.cancel()
+    }
+
+    fun installDownloadedUpdate(release: ReleaseInfo) {
+        val app = getApplication<Application>()
+        if (!ApkInstaller.canInstallPackages(app)) {
+            _updateState.value = UpdateUiState.NeedsInstallPermission(release)
+            return
+        }
+        UpdateCheckWorker.cancelNotification(app)
+        if (ApkInstaller.launchInstaller(app)) {
+            _updateState.value = UpdateUiState.ReadyToInstall(release)
+        } else {
+            _updateState.value = UpdateUiState.Error("تعذر فتح مثبّت الحزم. أعد تحميل التحديث.", release)
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        ApkInstaller.openInstallPermissionSettings(getApplication())
+    }
+
+    /** Called when the user returns to the app, e.g. after granting the install permission. */
+    fun onAppResumed() {
+        val state = _updateState.value
+        if (state is UpdateUiState.NeedsInstallPermission &&
+            ApkInstaller.canInstallPackages(getApplication())
+        ) {
+            installDownloadedUpdate(state.release)
         }
     }
 
