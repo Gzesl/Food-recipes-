@@ -56,6 +56,18 @@ interface RecipeDao {
     @Query("UPDATE recipes SET isFavorite = :isFavorite WHERE id = :recipeId")
     suspend fun setFavorite(recipeId: Long, isFavorite: Boolean)
 
+    @Query("UPDATE recipes SET thumbnailUri = :uri WHERE id = :recipeId")
+    suspend fun setThumbnail(recipeId: Long, uri: String)
+
+    @Query("SELECT COUNT(*) FROM recipes WHERE thumbnailUri = :uri")
+    suspend fun countUsingThumbnail(uri: String): Int
+
+    @Query("SELECT * FROM recipes WHERE thumbnailUri = '' AND dishNameEn != ''")
+    suspend fun findWithoutPhoto(): List<RecipeEntity>
+
+    @Query("SELECT titleAr FROM recipes WHERE isSuggested = 1")
+    suspend fun suggestedTitles(): List<String>
+
     @Query("DELETE FROM recipes WHERE id = :recipeId")
     suspend fun deleteRecipeById(recipeId: Long)
 

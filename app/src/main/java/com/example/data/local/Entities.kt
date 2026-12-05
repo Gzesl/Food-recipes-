@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ForeignKey
@@ -35,10 +36,15 @@ data class RecipeEntity(
     val stepsJson: String = "[]",
     val substitutionsJson: String = "[]",
     val extractedVisualText: String = "",
+    /** Dish photo: a file in the app's storage, or empty for the placeholder. */
     val thumbnailUri: String = "",
     val cookedCount: Int = 0,
     val isFavorite: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** True for recipes the app suggested ("وصفات مقترحة"); false for the user's own ("وصفاتي"). */
+    @ColumnInfo(defaultValue = "0") val isSuggested: Boolean = false,
+    /** Well-known English dish name, used to look up a dish photo. */
+    @ColumnInfo(defaultValue = "''") val dishNameEn: String = ""
 )
 
 @Entity(

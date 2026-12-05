@@ -15,13 +15,16 @@ import com.example.data.local.ShoppingItemEntity
 import com.example.data.media.AudioTrackExtractor
 import com.example.data.media.MediaAttachment
 import com.example.data.media.MediaKind
+import com.example.data.media.RecipeImageStore
 import com.example.data.media.VideoMediaProcessor
+import com.example.data.network.DishPhotoFinder
 import com.example.data.network.ExtractedRecipeResult
 import com.example.data.network.GeminiFileUploader
 import com.example.data.network.GeminiRecipeExtractor
 import com.example.data.network.LinkMetadataFetcher
 import com.example.data.network.TelegramPostInput
 import com.example.data.preferences.SettingsStore
+import com.example.domain.BuiltInSuggestions
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
@@ -58,6 +61,8 @@ class RecipeRepository(private val context: Context) {
     val mediaProcessor = VideoMediaProcessor(context)
     private val fileUploader = GeminiFileUploader(context)
     private val audioExtractor = AudioTrackExtractor(context)
+    private val imageStore = RecipeImageStore(context)
+    private val photoFinder = DishPhotoFinder()
     val geminiExtractor = GeminiRecipeExtractor()
     val telegramParser = TelegramExportParser(context)
     val backupManager = BackupManager(context, db)
@@ -144,8 +149,129 @@ class RecipeRepository(private val context: Context) {
 
         rememberWorkingModel(settings.geminiModel)
         onProgress(ExtractionProgress("جاري حفظ الوصفة…"))
-        return saveExtractedRecipe(extracted)
+        val id = saveExtractedRecipe(extracted)
+        onProgress(ExtractionProgress("جاري تجهيز صورة الطبق…"))
+        ensureDishPhoto(id, mediaUris, linkCtx?.thumbnailUrl.orEmpty())
+        return id
     }
+
+    // ---- Dish photos ----
+
+    /**
+     * Gives a recipe a photo if it has none: the picked image or a frame of the picked video,
+     * then the video's cover image, then a photo of the dish from Wikipedia. Best effort.
+     */
+    suspend fun ensureDishPhoto(recipeId: Long, mediaUris: List<Uri> = emptyList(), coverUrl: String = "") {
+        try {
+            val recipe = recipeDao.getRecipeById(recipeId)?.recipe ?: return
+            if (recipe.thumbnailUri.isNotBlank()) return
+            val photo = mediaUris.sortedBy { uri ->
+                if (context.contentResolver.getType(uri).orEmpty().startsWith("image/")) 0 else 1
+            }.firstNotNullOfOrNull { imageStore.saveFromLocal(it) }
+                ?: coverUrl.takeIf { it.isNotBlank() }?.let { imageStore.saveFromUrl(it) }
+                ?: photoFinder.findPhotoUrl(recipe.dishNameEn, recipe.titleAr)?.let { imageStore.saveFromUrl(it) }
+            if (photo != null) recipeDao.setThumbnail(recipeId, photo)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The card shows a placeholder instead.
+        }
+    }
+
+    private val photoLookupTried = mutableSetOf<Long>()
+
+    /** Looks up photos for recipes that still have none (once per app session). */
+    suspend fun fillMissingDishPhotos() {
+        val pending = recipeDao.findWithoutPhoto().filter { synchronized(photoLookupTried) { photoLookupTried.add(it.id) } }
+        for (recipe in pending) ensureDishPhoto(recipe.id)
+    }
+
+    /** The user picked their own photo for a recipe. */
+    suspend fun setRecipePhoto(recipeId: Long, uri: Uri): Boolean {
+        val saved = imageStore.saveFromLocal(uri) ?: return false
+        val old = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
+        recipeDao.setThumbnail(recipeId, saved)
+        deletePhotoIfUnused(old)
+        return true
+    }
+
+    suspend fun removeRecipePhoto(recipeId: Long) {
+        val old = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
+        recipeDao.setThumbnail(recipeId, "")
+        synchronized(photoLookupTried) { photoLookupTried.add(recipeId) }
+        deletePhotoIfUnused(old)
+    }
+
+    private suspend fun deletePhotoIfUnused(uri: String) {
+        if (uri.isNotBlank() && recipeDao.countUsingThumbnail(uri) == 0) imageStore.delete(uri)
+    }
+
+    // ---- App-suggested recipes ("وصفات مقترحة") ----
+
+    /** Adds the built-in starter suggestions once per list version. */
+    suspend fun ensureBuiltInSuggestions() {
+        if (settingsStore.builtInSuggestionsVersion() >= BuiltInSuggestions.VERSION) return
+        for (s in BuiltInSuggestions.ALL) {
+            if (recipeDao.findBySourcePostId(s.recipe.sourcePostId) == null) {
+                recipeDao.insertRecipeWithIngredients(s.recipe, s.ingredients)
+            }
+        }
+        settingsStore.setBuiltInSuggestionsVersion(BuiltInSuggestions.VERSION)
+    }
+
+    /** Asks Gemini for new Halal recipes using [availableIngredients]; returns how many were added. */
+    suspend fun generateSuggestions(availableIngredients: List<String>): Int {
+        val settings = settingsStore.getSnapshot()
+        require(settings.geminiApiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        require(availableIngredients.isNotEmpty()) { "اختر بعض المكونات المتوفرة لديك أولاً." }
+        val existing = recipeDao.suggestedTitles()
+        val suggestions = geminiExtractor.suggestRecipes(
+            apiKey = settings.geminiApiKey,
+            model = settings.geminiModel,
+            availableIngredients = availableIngredients,
+            avoidTitles = existing
+        )
+        rememberWorkingModel(settings.geminiModel)
+        val known = existing.map { it.trim() }.toMutableSet()
+        val newIds = mutableListOf<Long>()
+        for (s in suggestions) {
+            if (!known.add(s.recipe.titleAr.trim())) continue
+            newIds += recipeDao.insertRecipeWithIngredients(
+                s.recipe.copy(isSuggested = true, sourcePlatform = "مقترحة من التطبيق"),
+                s.ingredients
+            )
+        }
+        for (id in newIds) ensureDishPhoto(id)
+        return newIds.size
+    }
+
+    /**
+     * Copies a suggested recipe into "وصفاتي". The suggestion stays where it is; saving the same
+     * suggestion again returns the existing copy.
+     */
+    suspend fun saveSuggestionToMyRecipes(suggestionId: Long): Long {
+        val source = recipeDao.getRecipeById(suggestionId)
+            ?: throw IllegalStateException("الوصفة غير موجودة.")
+        val copyKey = savedCopyKey(source.recipe)
+        recipeDao.findBySourcePostId(copyKey)?.let { return it.id }
+        val copy = source.recipe.copy(
+            id = 0,
+            isSuggested = false,
+            sourcePostId = copyKey,
+            cookedCount = 0,
+            isFavorite = false,
+            thumbnailUri = source.recipe.thumbnailUri.takeIf { it.isNotBlank() }
+                ?.let { imageStore.duplicate(it) }.orEmpty(),
+            createdAt = System.currentTimeMillis()
+        )
+        return recipeDao.insertRecipeWithIngredients(copy, source.ingredients.map { it.copy(id = 0) })
+    }
+
+    /** Marks a copy in "وصفاتي" with the suggestion it came from. */
+    fun savedCopyKey(recipe: com.example.data.local.RecipeEntity): String =
+        "saved-from:" + recipe.sourcePostId.ifBlank { "id-${recipe.id}" }
 
     /**
      * Prepares media so the upload stays small:
@@ -340,7 +466,9 @@ class RecipeRepository(private val context: Context) {
     }
 
     suspend fun deleteRecipe(recipeId: Long) {
+        val photo = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
         recipeDao.deleteRecipeById(recipeId)
+        deletePhotoIfUnused(photo)
     }
 
     suspend fun updateIngredientQuantity(ingredient: RecipeIngredientEntity, newQuantity: Double, newUnit: String) {

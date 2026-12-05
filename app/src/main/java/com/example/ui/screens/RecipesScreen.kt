@@ -72,6 +72,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.repository.RecipeDisplayModel
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import com.example.data.local.RecipeEntity
+import com.example.ui.RecipeSection
+import com.example.ui.SuggestionUiState
+import com.example.ui.components.DishImage
 import com.example.ui.RecipeFilter
 import com.example.ui.RecipeSortMode
 import com.example.ui.components.DifficultyBadge
@@ -94,6 +103,15 @@ fun RecipesScreen(
     onToggleFavorite: (Long, Boolean) -> Unit,
     onOpenAddRecipe: () -> Unit,
     onOpenTelegramImport: () -> Unit,
+    section: RecipeSection,
+    sectionCounts: Map<RecipeSection, Int>,
+    onSectionSelected: (RecipeSection) -> Unit,
+    savedSuggestionKey: (RecipeEntity) -> String,
+    savedSuggestionKeys: Set<String>,
+    onSaveSuggestion: (Long) -> Unit,
+    suggestionState: SuggestionUiState,
+    onGenerateSuggestions: () -> Unit,
+    onOpenCookNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -132,6 +150,24 @@ fun RecipesScreen(
                         onOpenAddRecipe = onOpenAddRecipe,
                         onOpenTelegramImport = onOpenTelegramImport
                     )
+                }
+
+                item {
+                    SectionTabs(
+                        section = section,
+                        counts = sectionCounts,
+                        onSectionSelected = onSectionSelected
+                    )
+                }
+
+                if (section == RecipeSection.SUGGESTED) {
+                    item {
+                        SuggestionsIntro(
+                            state = suggestionState,
+                            onGenerate = onGenerateSuggestions,
+                            onOpenCookNow = onOpenCookNow
+                        )
+                    }
                 }
 
                 item {
@@ -232,21 +268,24 @@ fun RecipesScreen(
                 }
 
                 if (recipes.isEmpty()) {
-                    item {
-                        EmptyRecipesState(
-                            hasAnyRecipes = totalCount > 0,
-                            onAddClick = onOpenAddRecipe,
-                            onTelegramClick = onOpenTelegramImport
-                        )
+                    if (section == RecipeSection.MINE) {
+                        item {
+                            EmptyRecipesState(
+                                hasAnyRecipes = (sectionCounts[RecipeSection.MINE] ?: 0) > 0,
+                                onAddClick = onOpenAddRecipe,
+                                onTelegramClick = onOpenTelegramImport
+                            )
+                        }
                     }
                 } else {
                     items(recipes, key = { it.data.recipe.id }) { item ->
+                        val recipe = item.data.recipe
                         RecipeCardItem(
                             item = item,
-                            onClick = { onRecipeClick(item.data.recipe.id) },
-                            onToggleFavorite = {
-                                onToggleFavorite(item.data.recipe.id, item.data.recipe.isFavorite)
-                            }
+                            onClick = { onRecipeClick(recipe.id) },
+                            onToggleFavorite = { onToggleFavorite(recipe.id, recipe.isFavorite) },
+                            isSavedToMine = recipe.isSuggested && savedSuggestionKey(recipe) in savedSuggestionKeys,
+                            onSaveSuggestion = { onSaveSuggestion(recipe.id) }
                         )
                     }
                 }
@@ -371,7 +410,9 @@ private fun EditorialHeaderBanner(
 private fun RecipeCardItem(
     item: RecipeDisplayModel,
     onClick: () -> Unit,
-    onToggleFavorite: () -> Unit
+    onToggleFavorite: () -> Unit,
+    isSavedToMine: Boolean,
+    onSaveSuggestion: () -> Unit
 ) {
     val recipe = item.data.recipe
     val match = item.pantryMatch
@@ -385,6 +426,14 @@ private fun RecipeCardItem(
             .fillMaxWidth()
             .testTag("recipe_card_${recipe.id}")
     ) {
+        DishImage(
+            imageUri = recipe.thumbnailUri,
+            titleAr = recipe.titleAr,
+            ingredientNames = item.data.ingredients.map { it.nameAr },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(150.dp)
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -402,7 +451,7 @@ private fun RecipeCardItem(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         DifficultyBadge(score = recipe.difficultyScore, labelAr = recipe.difficultyLabelAr)
-                        PlatformPill(platform = recipe.sourcePlatform)
+                        if (!recipe.isSuggested) PlatformPill(platform = recipe.sourcePlatform)
                         if (recipe.sourceLanguage != "العربية" && recipe.sourceLanguage != "غير محدد") {
                             PlatformPill(platform = "مترجمة من ${recipe.sourceLanguage}")
                         }
@@ -529,6 +578,26 @@ private fun RecipeCardItem(
                 }
             }
 
+            if (recipe.isSuggested) {
+                if (isSavedToMine) {
+                    Text(
+                        text = "✓ محفوظة في وصفاتي",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = HalalBadgeGreen
+                    )
+                } else {
+                    OutlinedButton(
+                        onClick = onSaveSuggestion,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("save_suggestion_${recipe.id}")
+                    ) {
+                        Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("حفظ في وصفاتي")
+                    }
+                }
+            }
+
             if (recipe.hasHalalSubstitutions || recipe.hasEstimatedQuantities) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -541,6 +610,80 @@ private fun RecipeCardItem(
                         EstimatedWarningPill()
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTabs(
+    section: RecipeSection,
+    counts: Map<RecipeSection, Int>,
+    onSectionSelected: (RecipeSection) -> Unit
+) {
+    TabRow(
+        selectedTabIndex = section.ordinal,
+        containerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.clip(RoundedCornerShape(14.dp))
+    ) {
+        RecipeSection.entries.forEach { s ->
+            Tab(
+                selected = s == section,
+                onClick = { onSectionSelected(s) },
+                text = { Text("${s.labelAr} (${counts[s] ?: 0})") },
+                modifier = Modifier.testTag("section_tab_${s.name.lowercase()}")
+            )
+        }
+    }
+}
+
+@Composable
+private fun SuggestionsIntro(
+    state: SuggestionUiState,
+    onGenerate: () -> Unit,
+    onOpenCookNow: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "وصفات يقترحها التطبيق، منفصلة عن وصفاتك. احفظ ما يعجبك في (وصفاتي).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onGenerate,
+                    enabled = state !is SuggestionUiState.Generating,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("generate_suggestions_button")
+                ) {
+                    if (state is SuggestionUiState.Generating) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الاقتراح…")
+                    } else {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("اقترح وصفات بمكوناتي")
+                    }
+                }
+                OutlinedButton(onClick = onOpenCookNow, shape = RoundedCornerShape(12.dp)) {
+                    Text("اختيار المكونات")
+                }
+            }
+            if (state is SuggestionUiState.Error) {
+                Text(
+                    text = state.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
         }
     }

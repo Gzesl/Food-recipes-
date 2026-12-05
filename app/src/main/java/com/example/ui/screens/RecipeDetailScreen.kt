@@ -2,6 +2,12 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.ui.draw.clip
+import com.example.ui.components.DishImage
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.animation.AnimatedVisibility
@@ -92,9 +98,20 @@ fun RecipeDetailScreen(
     onAddSingleIngredientToShopping: (RecipeIngredientEntity, Double, String) -> Unit,
     onUpdateIngredient: (RecipeIngredientEntity, Double, String) -> Unit,
     onMarkAsCooked: (Long) -> Unit,
-    onDeleteRecipe: (Long) -> Unit
+    onDeleteRecipe: (Long) -> Unit,
+    isSavedToMine: Boolean = false,
+    onSaveSuggestion: (Long) -> Unit = {},
+    onPickPhoto: (Long, Uri) -> Unit = { _, _ -> },
+    onRemovePhoto: (Long) -> Unit = {}
 ) {
     BackHandler { onBack() }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val id = detail?.data?.recipe?.id
+        if (uri != null && id != null) onPickPhoto(id, uri)
+    }
 
     val context = LocalContext.current
     var editingIngredient by remember { mutableStateOf<RecipeIngredientEntity?>(null) }
@@ -217,6 +234,90 @@ fun RecipeDetailScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // Dish photo
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                    ) {
+                        DishImage(
+                            imageUri = recipe.thumbnailUri,
+                            titleAr = recipe.titleAr,
+                            ingredientNames = detail.data.ingredients.map { it.nameAr },
+                            showTitleOnPlaceholder = true,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        photoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("change_photo_button")
+                                ) {
+                                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (recipe.thumbnailUri.isBlank()) "إضافة صورة" else "تغيير الصورة")
+                                }
+                            }
+                            if (recipe.thumbnailUri.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+                                ) {
+                                    TextButton(onClick = { onRemovePhoto(recipe.id) }) {
+                                        Text("إزالة")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (recipe.isSuggested) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = if (isSavedToMine) "وصفة مقترحة من التطبيق، ونسخة منها محفوظة في وصفاتي ✓"
+                                    else "وصفة مقترحة من التطبيق (ليست من وصفاتك).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!isSavedToMine) {
+                                    Button(
+                                        onClick = { onSaveSuggestion(recipe.id) },
+                                        modifier = Modifier.testTag("detail_save_suggestion_button")
+                                    ) {
+                                        Text("حفظ في وصفاتي")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Header metadata card
                 item {
                     Card(

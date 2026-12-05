@@ -5,8 +5,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -60,6 +62,32 @@ class SettingsStore(private val context: Context) {
         val LATEST_KNOWN_TAG = stringPreferencesKey("latest_known_tag")
         val NOTIFIED_TAG = stringPreferencesKey("notified_update_tag")
         val NOTIFICATION_PERMISSION_ASKED = booleanPreferencesKey("notification_permission_asked")
+        val BUILTIN_SUGGESTIONS_VERSION = intPreferencesKey("builtin_suggestions_version")
+        val COOK_NOW_SELECTION = stringSetPreferencesKey("cook_now_selection")
+        val COOK_NOW_ASSUME_STAPLES = booleanPreferencesKey("cook_now_assume_staples")
+    }
+
+    /** Ingredients picked in "وش أقدر أطبخ؟" (catalog ids). */
+    val cookNowSelection: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.COOK_NOW_SELECTION] ?: emptySet() }
+
+    /** Whether salt, water, oil and common spices count as always available. */
+    val cookNowAssumeStaples: Flow<Boolean> =
+        context.dataStore.data.map { it[Keys.COOK_NOW_ASSUME_STAPLES] ?: true }
+
+    suspend fun saveCookNowSelection(ids: Set<String>) {
+        context.dataStore.edit { it[Keys.COOK_NOW_SELECTION] = ids }
+    }
+
+    suspend fun setCookNowAssumeStaples(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.COOK_NOW_ASSUME_STAPLES] = enabled }
+    }
+
+    suspend fun builtInSuggestionsVersion(): Int =
+        context.dataStore.data.map { it[Keys.BUILTIN_SUGGESTIONS_VERSION] ?: 0 }.first()
+
+    suspend fun setBuiltInSuggestionsVersion(version: Int) {
+        context.dataStore.edit { it[Keys.BUILTIN_SUGGESTIONS_VERSION] = version }
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
