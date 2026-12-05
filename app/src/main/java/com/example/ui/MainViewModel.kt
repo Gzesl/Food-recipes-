@@ -503,6 +503,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _apiTestState.value = ApiTestUiState.Testing
             repository.settingsStore.saveGeminiConfig(apiKey, model)
             val res = repository.geminiExtractor.testConnection(apiKey, model)
+            if (res.isSuccess) repository.rememberWorkingModel(AppSettings.effectiveModel(model))
             _apiTestState.value = res.fold(
                 onSuccess = { ApiTestUiState.Success(it) },
                 onFailure = { ApiTestUiState.Error(it.localizedMessage ?: "فشل اختبار الاتصال") }

@@ -113,7 +113,14 @@ class RecipeRepository(private val context: Context) {
             sourcePostId = sourcePostId
         )
 
+        rememberWorkingModel(settings.geminiModel)
         return saveExtractedRecipe(extracted)
+    }
+
+    /** If the saved model failed and a fallback answered, make the fallback the new default. */
+    suspend fun rememberWorkingModel(savedModel: String) {
+        val working = geminiExtractor.lastWorkingModel ?: return
+        if (working != savedModel) settingsStore.saveGeminiModel(working)
     }
 
     suspend fun saveExtractedRecipe(extracted: ExtractedRecipeResult): Long {
@@ -179,6 +186,7 @@ class RecipeRepository(private val context: Context) {
                 posts = textOrLinkPosts,
                 linkFetcher = linkFetcher
             )
+            rememberWorkingModel(settings.geminiModel)
             batchOut.forEach { (postId, res) ->
                 res.fold(
                     onSuccess = { extracted ->

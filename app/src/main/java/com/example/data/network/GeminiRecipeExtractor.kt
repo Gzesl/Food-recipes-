@@ -54,8 +54,10 @@ class GeminiRecipeExtractor(
                         put("maxOutputTokens", 512)
                     })
                 }
-                val text = executeGeminiCall(apiKey.trim(), model.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }, payload)
-                Result.success("تم الاتصال بنجاح بالنموذج ($model): ${text.take(40)}")
+                val text = executeWithFallback(apiKey.trim(), model, payload)
+                val used = lastWorkingModel ?: model
+                val note = if (used != model) " (النموذج المختار غير متاح، تم استخدام $used)" else ""
+                Result.success("تم الاتصال بنجاح بالنموذج ($used)$note: ${text.take(40)}")
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -255,18 +257,75 @@ $enrichedPostsText
         results
     }
 
+    /** The model that last answered successfully; the repository saves it as the new default. */
+    @Volatile
+    var lastWorkingModel: String? = null
+        private set
+
+    /**
+     * Tries [primaryModel] first, then the known fallbacks, and finally any Flash model the
+     * API key can still use (from ListModels) when the others are retired or unavailable.
+     */
     private fun executeWithFallback(apiKey: String, primaryModel: String, payload: JSONObject): String {
-        val chosen = primaryModel.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
-        return try {
-            executeGeminiCall(apiKey, chosen, payload)
-        } catch (e: GeminiApiException) {
-            if (e.isTransient && chosen != AppSettings.FALLBACK_GEMINI_MODEL) {
-                executeGeminiCall(apiKey, AppSettings.FALLBACK_GEMINI_MODEL, payload)
-            } else {
-                throw e
+        val tried = mutableSetOf<String>()
+        var lastError: GeminiApiException? = null
+
+        fun attempt(model: String): String? {
+            if (!tried.add(model)) return null
+            return try {
+                executeGeminiCall(apiKey, model, payload).also { lastWorkingModel = model }
+            } catch (e: GeminiApiException) {
+                if (!e.canTryAnotherModel) throw e
+                lastError = e
+                null
             }
         }
+
+        val preferred = buildList {
+            add(primaryModel.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL })
+            lastWorkingModel?.let { add(it) }
+            addAll(AppSettings.FALLBACK_GEMINI_MODELS)
+        }
+        for (model in preferred) attempt(model)?.let { return it }
+
+        for (model in discoverAvailableModels(apiKey).take(3)) attempt(model)?.let { return it }
+
+        throw lastError ?: GeminiApiException("لا يتوفر أي نموذج Gemini لهذا المفتاح حالياً.", 404, false)
     }
+
+    /** Lists Flash models that support generateContent for this key, lightest and newest first. */
+    private fun discoverAvailableModels(apiKey: String): List<String> = try {
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
+            .header("x-goog-api-key", apiKey)
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return emptyList()
+            val models = JSONObject(response.body?.string().orEmpty()).optJSONArray("models") ?: JSONArray()
+            (0 until models.length())
+                .mapNotNull { models.optJSONObject(it) }
+                .filter { m ->
+                    val methods = m.optJSONArray("supportedGenerationMethods")
+                    methods != null && (0 until methods.length()).any { methods.optString(it) == "generateContent" }
+                }
+                .map { it.optString("name").removePrefix("models/") }
+                .filter { name ->
+                    name.startsWith("gemini-") && "flash" in name &&
+                        UNSUITABLE_MODEL_MARKERS.none { it in name }
+                }
+                .sortedWith(
+                    compareByDescending<String> { "lite" in it }
+                        .thenByDescending { modelVersion(it) }
+                        .thenBy { "preview" in it || "exp" in it }
+                )
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun modelVersion(name: String): Double =
+        Regex("gemini-(\\d+(?:\\.\\d+)?)").find(name)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
 
     private fun executeGeminiCall(apiKey: String, model: String, payload: JSONObject): String {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
@@ -286,13 +345,16 @@ $enrichedPostsText
                     rawBody
                 }
                 val isTransient = response.code in setOf(429, 500, 503, 504)
+                val modelUnavailable = response.code == 404 ||
+                    MODEL_UNAVAILABLE_HINTS.any { msg.contains(it, ignoreCase = true) }
                 val friendly = when (response.code) {
+                    404 -> "النموذج ($model) غير متاح: $msg"
                     400 -> "طلب غير صالح للنموذج ($model): $msg"
                     401, 403 -> "مفتاح Gemini API غير صالح أو غير مفعل. تحقق من المفتاح في الإعدادات."
                     429 -> "تم تجاوز حد الطلبات المؤقت على Gemini API (429). حاول مجدداً بعد لحظات."
                     else -> "خطأ من خادم Gemini (${response.code}): $msg"
                 }
-                throw GeminiApiException(friendly, response.code, isTransient)
+                throw GeminiApiException(friendly, response.code, isTransient, modelUnavailable)
             }
 
             val root = JSONObject(rawBody)
@@ -548,5 +610,15 @@ $enrichedPostsText
 class GeminiApiException(
     message: String,
     val statusCode: Int,
-    val isTransient: Boolean
-) : Exception(message)
+    val isTransient: Boolean,
+    val isModelUnavailable: Boolean = false
+) : Exception(message) {
+    /** Busy or retired models are worth retrying elsewhere; a bad key or bad request is not. */
+    val canTryAnotherModel: Boolean get() = isTransient || isModelUnavailable
+}
+
+private val MODEL_UNAVAILABLE_HINTS = listOf(
+    "no longer available", "is not found", "not supported for generateContent", "deprecated", "retired"
+)
+
+private val UNSUITABLE_MODEL_MARKERS = listOf("image", "tts", "audio", "live", "embedding", "thinking", "robotics")
