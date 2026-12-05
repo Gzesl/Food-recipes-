@@ -1,11 +1,14 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
@@ -47,6 +51,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.data.updater.UpdateCheckWorker
 import com.example.ui.ExtractionUiState
 import com.example.ui.MainViewModel
 import com.example.ui.PendingSharePayload
@@ -83,6 +88,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingShareIntent(intent)
+        if (savedInstanceState == null) handleUpdateIntent(intent)
 
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -97,6 +103,19 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        handleUpdateIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(UpdateCheckWorker.EXTRA_OPEN_UPDATE, false) == true) {
+            intent.removeExtra(UpdateCheckWorker.EXTRA_OPEN_UPDATE)
+            viewModel.requestOpenUpdate()
+        }
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
@@ -150,6 +169,25 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val apiTestState by viewModel.apiTestState.collectAsStateWithLifecycle()
     val pendingShare by viewModel.pendingShare.collectAsStateWithLifecycle()
+    val openUpdateRequest by viewModel.openUpdateRequests.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    // Ask once for notification permission (Android 13+) so update alerts can be shown.
+    LaunchedEffect(settings.periodicUpdateEnabled) {
+        val snapshot = viewModel.settingsSnapshot()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            snapshot.periodicUpdateEnabled &&
+            !snapshot.notificationPermissionAsked &&
+            !UpdateCheckWorker.hasNotificationPermission(context)
+        ) {
+            viewModel.markNotificationPermissionAsked()
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     var showAddSheet by remember { mutableStateOf(false) }
 
@@ -176,6 +214,21 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     }
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
+
+    // Opened from the "update available" notification: go to the update section once the
+    // navigation graph is ready.
+    val navReady = navBackStackEntry != null
+    LaunchedEffect(openUpdateRequest, navReady) {
+        if (openUpdateRequest && navReady) {
+            showAddSheet = false
+            navController.navigate(Routes.SETTINGS) {
+                popUpTo(Routes.RECIPES) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+            viewModel.consumeOpenUpdateRequest()
+        }
+    }
     val currentRoute = navBackStackEntry?.destination?.route
     val showBottomBar = currentRoute in setOf(
         Routes.RECIPES, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
@@ -315,8 +368,12 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                     onClearBulkState = viewModel::clearBulkImportState,
                     onExportBackup = viewModel::exportBackup,
                     onImportBackup = viewModel::importBackup,
-                    onSaveUpdateRepo = viewModel::saveUpdateRepoSettings,
-                    onCheckUpdatesNow = viewModel::checkForUpdatesNow
+                    onSetPeriodicUpdates = viewModel::setPeriodicUpdatesEnabled,
+                    onCheckUpdatesNow = viewModel::checkForUpdatesNow,
+                    onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                    onInstallUpdate = viewModel::installDownloadedUpdate,
+                    onOpenInstallPermission = viewModel::openInstallPermissionSettings
                 )
             }
 

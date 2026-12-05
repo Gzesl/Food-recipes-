@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -27,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Pause
@@ -68,7 +68,7 @@ import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.data.importer.TelegramParseSummary
 import com.example.data.preferences.AppSettings
-import com.example.data.updater.UpdateCheckResult
+import com.example.data.updater.ReleaseInfo
 import com.example.ui.ApiTestUiState
 import com.example.ui.BulkImportUiState
 import com.example.ui.UpdateUiState
@@ -76,7 +76,6 @@ import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedBg
 import com.example.ui.theme.HalalBadgeBg
 import com.example.ui.theme.HalalBadgeGreen
-import com.example.ui.theme.WarningAmberBg
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -95,8 +94,12 @@ fun SettingsScreen(
     onClearBulkState: () -> Unit,
     onExportBackup: (Uri) -> Unit,
     onImportBackup: (Uri) -> Unit,
-    onSaveUpdateRepo: (String, String, Boolean) -> Unit,
-    onCheckUpdatesNow: (String, String) -> Unit,
+    onSetPeriodicUpdates: (Boolean) -> Unit,
+    onCheckUpdatesNow: () -> Unit,
+    onDownloadUpdate: (ReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onInstallUpdate: (ReleaseInfo) -> Unit,
+    onOpenInstallPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -105,8 +108,6 @@ fun SettingsScreen(
     var modelInput by remember(settings.geminiModel) { mutableStateOf(settings.geminiModel) }
     var showKey by remember { mutableStateOf(false) }
 
-    var repoOwnerInput by remember(settings.githubOwner) { mutableStateOf(settings.githubOwner) }
-    var repoNameInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var periodicUpdates by remember(settings.periodicUpdateEnabled) {
         mutableStateOf(settings.periodicUpdateEnabled)
     }
@@ -147,7 +148,6 @@ fun SettingsScreen(
                 )
             }
 
-            // 1. Gemini API Key Section
             item {
                 SectionCard(title = "مفتاح Gemini API ونموذج الذكاء الاصطناعي") {
                     OutlinedTextField(
@@ -216,7 +216,6 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Telegram Bulk Channel History Import
             item {
                 SectionCard(title = "الاستيراد الجماعي من أرشيف تيليجرام (150–200+ وصفة)") {
                     Text(
@@ -348,7 +347,6 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Backup & Restore
             item {
                 SectionCard(title = "النسخ الاحتياطي والاستعادة") {
                     Text(
@@ -377,31 +375,13 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Token-Free GitHub Releases Self-Update
             item {
-                SectionCard(title = "تحديثات التطبيق (GitHub Releases — بدون Token)") {
+                SectionCard(title = "تحديثات التطبيق") {
                     Text(
                         text = "الإصدار الحالي: v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = repoOwnerInput,
-                            onValueChange = { repoOwnerInput = it },
-                            label = { Text("المالك (Owner)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f).testTag("github_owner_input")
-                        )
-                        OutlinedTextField(
-                            value = repoNameInput,
-                            onValueChange = { repoNameInput = it },
-                            label = { Text("المستودع (Repo)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f).testTag("github_repo_input")
-                        )
-                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -410,12 +390,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "إشعارات التحديث الدورية (WorkManager)",
+                                text = "إشعار عند توفر تحديث",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "فحص الإصدارات الجديدة تلقائياً كل 24 ساعة",
+                                text = "يتم الفحص تلقائياً كل 12 ساعة عند الاتصال بالإنترنت",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -433,18 +413,16 @@ fun SettingsScreen(
                                         notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                 }
-                                onSaveUpdateRepo(repoOwnerInput, repoNameInput, enabled)
+                                onSetPeriodicUpdates(enabled)
                             },
                             modifier = Modifier.testTag("periodic_update_switch")
                         )
                     }
 
+                    val busy = updateState is UpdateUiState.Checking || updateState is UpdateUiState.Downloading
                     Button(
-                        onClick = {
-                            onSaveUpdateRepo(repoOwnerInput, repoNameInput, periodicUpdates)
-                            onCheckUpdatesNow(repoOwnerInput, repoNameInput)
-                        },
-                        enabled = updateState !is UpdateUiState.Checking,
+                        onClick = onCheckUpdatesNow,
+                        enabled = !busy,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -456,73 +434,140 @@ fun SettingsScreen(
                                 strokeWidth = 2.dp,
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
-                            Spacer(Modifier.width(8.dp))
                         } else {
                             Icon(Icons.Default.SystemUpdate, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
                         }
+                        Spacer(Modifier.width(8.dp))
                         Text("البحث عن تحديث")
                     }
 
-                    if (updateState is UpdateUiState.ResultReady) {
-                        when (val res = updateState.result) {
-                            is UpdateCheckResult.UpToDate -> {
-                                StatusBanner(
-                                    "تطبيقك محدث على آخر إصدار (v${res.currentVersion}).",
-                                    isError = false
-                                )
-                            }
-                            is UpdateCheckResult.UpdateAvailable -> {
-                                val release = res.release
-                                Surface(
-                                    color = HalalBadgeBg,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "يتوفر تحديث جديد: ${release.tagName}",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = HalalBadgeGreen
-                                        )
-                                        if (release.changelog.isNotBlank()) {
-                                            Text(
-                                                text = release.changelog.take(400),
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
-                                        }
-                                        Button(
-                                            onClick = {
-                                                val url = release.apkDownloadUrl ?: release.htmlUrl
-                                                if (url.isNotBlank()) {
-                                                    runCatching {
-                                                        context.startActivity(
-                                                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                                        )
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text("تحميل وتثبيت التحديث (APK)")
-                                        }
-                                    }
-                                }
-                            }
-                            is UpdateCheckResult.Error -> {
-                                StatusBanner(res.message, isError = true)
-                            }
-                        }
-                    }
+                    UpdateStatusPanel(
+                        state = updateState,
+                        onDownload = onDownloadUpdate,
+                        onCancelDownload = onCancelUpdateDownload,
+                        onInstall = onInstallUpdate,
+                        onOpenInstallPermission = onOpenInstallPermission
+                    )
                 }
             }
         }
     }
 }
+
+@Composable
+private fun UpdateStatusPanel(
+    state: UpdateUiState,
+    onDownload: (ReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstall: (ReleaseInfo) -> Unit,
+    onOpenInstallPermission: () -> Unit
+) {
+    when (state) {
+        UpdateUiState.Idle, UpdateUiState.Checking -> Unit
+
+        is UpdateUiState.UpToDate ->
+            StatusBanner("تطبيقك محدّث إلى آخر إصدار (v${state.currentVersion}).", isError = false)
+
+        is UpdateUiState.Error -> {
+            StatusBanner(state.message, isError = true)
+            state.release?.let { release ->
+                OutlinedButton(onClick = { onDownload(release) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("إعادة المحاولة")
+                }
+            }
+        }
+
+        is UpdateUiState.Available -> ReleaseCard(state.release) {
+            Button(
+                onClick = { onDownload(state.release) },
+                enabled = state.release.apkDownloadUrl != null,
+                modifier = Modifier.fillMaxWidth().testTag("download_update_button")
+            ) {
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (state.release.apkDownloadUrl != null) {
+                        "تحميل وتثبيت التحديث" + sizeLabel(state.release.apkSizeBytes)
+                    } else {
+                        "لا يوجد ملف APK في هذا الإصدار"
+                    }
+                )
+            }
+        }
+
+        is UpdateUiState.Downloading -> ReleaseCard(state.release) {
+            if (state.progress >= 0f) {
+                LinearProgressIndicator(
+                    progress = { state.progress },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "جاري التحميل… ${(state.progress * 100).toInt()}%",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text("جاري التحميل…", style = MaterialTheme.typography.bodySmall)
+            }
+            OutlinedButton(onClick = onCancelDownload, modifier = Modifier.fillMaxWidth()) {
+                Text("إلغاء التحميل")
+            }
+        }
+
+        is UpdateUiState.ReadyToInstall -> ReleaseCard(state.release) {
+            Button(
+                onClick = { onInstall(state.release) },
+                modifier = Modifier.fillMaxWidth().testTag("install_update_button")
+            ) {
+                Text("تثبيت التحديث")
+            }
+        }
+
+        is UpdateUiState.NeedsInstallPermission -> ReleaseCard(state.release) {
+            Text(
+                text = "اكتمل التحميل. يحتاج أندرويد إلى إذنك للسماح لهذا التطبيق بتثبيت التحديثات، ثم ارجع إلى التطبيق لإكمال التثبيت.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Button(onClick = onOpenInstallPermission, modifier = Modifier.fillMaxWidth()) {
+                Text("السماح بتثبيت التحديثات")
+            }
+            OutlinedButton(onClick = { onInstall(state.release) }, modifier = Modifier.fillMaxWidth()) {
+                Text("تثبيت التحديث")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReleaseCard(release: ReleaseInfo, actions: @Composable () -> Unit) {
+    Surface(
+        color = HalalBadgeBg,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "يتوفر تحديث جديد: ${release.tagName}",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = HalalBadgeGreen
+            )
+            if (release.changelog.isNotBlank()) {
+                Text(
+                    text = release.changelog.take(400),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            actions()
+        }
+    }
+}
+
+private fun sizeLabel(bytes: Long): String =
+    if (bytes <= 0) "" else " (%.1f م.ب)".format(bytes / (1024.0 * 1024.0))
 
 @Composable
 private fun SectionCard(

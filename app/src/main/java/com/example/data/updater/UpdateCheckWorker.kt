@@ -7,11 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -24,6 +24,7 @@ import com.example.R
 import com.example.data.preferences.SettingsStore
 import java.util.concurrent.TimeUnit
 
+/** Periodic background check for a newer GitHub release, posting a notification when found. */
 class UpdateCheckWorker(
     private val appContext: Context,
     params: WorkerParameters
@@ -34,66 +35,31 @@ class UpdateCheckWorker(
         val settings = settingsStore.getSnapshot()
         if (!settings.periodicUpdateEnabled) return Result.success()
 
-        return when (val result = GitHubUpdater.checkLatestRelease(settings.githubOwner, settings.githubRepo)) {
+        return when (val result = GitHubUpdater.checkLatestRelease()) {
             is UpdateCheckResult.UpdateAvailable -> {
                 val release = result.release
-                val downloadTarget = release.apkDownloadUrl ?: release.htmlUrl
-                settingsStore.recordUpdateCheck(release.tagName, downloadTarget)
-                if (release.tagName != settings.latestKnownTag) {
-                    postUpdateNotification(release)
+                if (release.tagName != settings.notifiedTag) {
+                    if (postUpdateNotification(appContext, release)) {
+                        settingsStore.recordNotifiedTag(release.tagName)
+                    }
                 }
+                settingsStore.recordUpdateCheck(release.tagName)
                 Result.success()
             }
             is UpdateCheckResult.UpToDate -> {
-                settingsStore.recordUpdateCheck("", "")
+                settingsStore.recordUpdateCheck("")
                 Result.success()
             }
-            is UpdateCheckResult.Error -> Result.retry()
+            is UpdateCheckResult.Error ->
+                if (runAttemptCount < 3) Result.retry() else Result.success()
         }
-    }
-
-    private fun postUpdateNotification(release: ReleaseInfo) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
-
-        ensureChannel(appContext)
-        val targetUrl = release.apkDownloadUrl ?: release.htmlUrl
-        val openIntent = if (targetUrl.isNotBlank()) {
-            Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
-        } else {
-            Intent(appContext, MainActivity::class.java)
-        }.apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-
-        val pendingIntent = PendingIntent.getActivity(
-            appContext,
-            1002,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("تحديث جديد لوصفتي الحلال (${release.tagName})")
-            .setContentText("اضغط لتحميل الإصدار الجديد مباشرة من GitHub Releases.")
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setAutoCancel(true)
-            .setContentIntent(pendingIntent)
-            .build()
-
-        NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
     }
 
     companion object {
         private const val WORK_NAME = "wasfati_periodic_update_check"
         private const val CHANNEL_ID = "wasfati_updates"
         private const val NOTIFICATION_ID = 4201
+        const val EXTRA_OPEN_UPDATE = "com.example.extra.OPEN_UPDATE"
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -102,34 +68,76 @@ class UpdateCheckWorker(
                     "تحديثات التطبيق",
                     NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
-                    description = "إشعارات توفر إصدارات جديدة من وصفتي الحلال"
+                    description = "تنبيه عند توفر إصدار جديد من التطبيق"
                 }
-                val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                mgr.createNotificationChannel(channel)
+                context.getSystemService(NotificationManager::class.java)
+                    ?.createNotificationChannel(channel)
             }
         }
 
-        fun schedulePeriodicChecks(context: Context, enabled: Boolean) {
-            runCatching {
-                val wm = WorkManager.getInstance(context)
-                if (!enabled) {
-                    wm.cancelUniqueWork(WORK_NAME)
-                    return
-                }
-                val constraints = Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
+        fun hasNotificationPermission(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
 
-                val req = PeriodicWorkRequestBuilder<UpdateCheckWorker>(24, TimeUnit.HOURS)
-                    .setConstraints(constraints)
-                    .build()
+        /** Returns true if the notification was posted. */
+        fun postUpdateNotification(context: Context, release: ReleaseInfo): Boolean {
+            if (!hasNotificationPermission(context)) return false
+            ensureChannel(context)
 
-                wm.enqueueUniquePeriodicWork(
-                    WORK_NAME,
-                    ExistingPeriodicWorkPolicy.KEEP,
-                    req
-                )
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_UPDATE, true)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                1002,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_update)
+                .setContentTitle("يتوفر تحديث جديد للتطبيق")
+                .setContentText("الإصدار ${release.tagName} جاهز. اضغط لفتح التطبيق وتثبيته.")
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            return try {
+                NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+                true
+            } catch (_: SecurityException) {
+                false
+            }
+        }
+
+        fun cancelNotification(context: Context) {
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+        }
+
+        fun schedulePeriodicChecks(context: Context, enabled: Boolean) {
+            val wm = WorkManager.getInstance(context)
+            if (!enabled) {
+                wm.cancelUniqueWork(WORK_NAME)
+                return
+            }
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+
+            val request = PeriodicWorkRequestBuilder<UpdateCheckWorker>(12, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
+                .build()
+
+            // UPDATE keeps the existing schedule but applies the new interval to installs
+            // that were previously scheduled every 24 hours.
+            wm.enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
         }
     }
 }

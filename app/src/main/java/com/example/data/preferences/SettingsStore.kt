@@ -17,18 +17,15 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class AppSettings(
     val geminiApiKey: String = "",
     val geminiModel: String = DEFAULT_GEMINI_MODEL,
-    val githubOwner: String = DEFAULT_GITHUB_OWNER,
-    val githubRepo: String = DEFAULT_GITHUB_REPO,
     val periodicUpdateEnabled: Boolean = true,
     val lastUpdateCheckMillis: Long = 0L,
     val latestKnownTag: String = "",
-    val latestReleaseUrl: String = ""
+    val notifiedTag: String = "",
+    val notificationPermissionAsked: Boolean = false
 ) {
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
         const val FALLBACK_GEMINI_MODEL = "gemini-2.5-flash-lite"
-        const val DEFAULT_GITHUB_OWNER = "saadalharby96"
-        const val DEFAULT_GITHUB_REPO = "wasfati-halal"
     }
 }
 
@@ -37,12 +34,11 @@ class SettingsStore(private val context: Context) {
     private object Keys {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val GEMINI_MODEL = stringPreferencesKey("gemini_model")
-        val GITHUB_OWNER = stringPreferencesKey("github_owner")
-        val GITHUB_REPO = stringPreferencesKey("github_repo")
         val PERIODIC_UPDATE = booleanPreferencesKey("periodic_update_enabled")
         val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check_millis")
         val LATEST_KNOWN_TAG = stringPreferencesKey("latest_known_tag")
-        val LATEST_RELEASE_URL = stringPreferencesKey("latest_release_url")
+        val NOTIFIED_TAG = stringPreferencesKey("notified_update_tag")
+        val NOTIFICATION_PERMISSION_ASKED = booleanPreferencesKey("notification_permission_asked")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -50,14 +46,11 @@ class SettingsStore(private val context: Context) {
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
             geminiModel = prefs[Keys.GEMINI_MODEL]?.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
                 ?: AppSettings.DEFAULT_GEMINI_MODEL,
-            githubOwner = prefs[Keys.GITHUB_OWNER]?.ifBlank { AppSettings.DEFAULT_GITHUB_OWNER }
-                ?: AppSettings.DEFAULT_GITHUB_OWNER,
-            githubRepo = prefs[Keys.GITHUB_REPO]?.ifBlank { AppSettings.DEFAULT_GITHUB_REPO }
-                ?: AppSettings.DEFAULT_GITHUB_REPO,
             periodicUpdateEnabled = prefs[Keys.PERIODIC_UPDATE] ?: true,
             lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK] ?: 0L,
             latestKnownTag = prefs[Keys.LATEST_KNOWN_TAG] ?: "",
-            latestReleaseUrl = prefs[Keys.LATEST_RELEASE_URL] ?: ""
+            notifiedTag = prefs[Keys.NOTIFIED_TAG] ?: "",
+            notificationPermissionAsked = prefs[Keys.NOTIFICATION_PERMISSION_ASKED] ?: false
         )
     }
 
@@ -70,19 +63,23 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun saveUpdateRepoConfig(owner: String, repo: String, periodicEnabled: Boolean) {
+    suspend fun setPeriodicUpdateEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs -> prefs[Keys.PERIODIC_UPDATE] = enabled }
+    }
+
+    /** Records a completed check; pass an empty [latestTag] when already up to date. */
+    suspend fun recordUpdateCheck(latestTag: String) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.GITHUB_OWNER] = owner.trim().ifBlank { AppSettings.DEFAULT_GITHUB_OWNER }
-            prefs[Keys.GITHUB_REPO] = repo.trim().ifBlank { AppSettings.DEFAULT_GITHUB_REPO }
-            prefs[Keys.PERIODIC_UPDATE] = periodicEnabled
+            prefs[Keys.LAST_UPDATE_CHECK] = System.currentTimeMillis()
+            prefs[Keys.LATEST_KNOWN_TAG] = latestTag
         }
     }
 
-    suspend fun recordUpdateCheck(tag: String, url: String) {
-        context.dataStore.edit { prefs ->
-            prefs[Keys.LAST_UPDATE_CHECK] = System.currentTimeMillis()
-            if (tag.isNotBlank()) prefs[Keys.LATEST_KNOWN_TAG] = tag
-            if (url.isNotBlank()) prefs[Keys.LATEST_RELEASE_URL] = url
-        }
+    suspend fun recordNotifiedTag(tag: String) {
+        context.dataStore.edit { prefs -> prefs[Keys.NOTIFIED_TAG] = tag }
+    }
+
+    suspend fun markNotificationPermissionAsked() {
+        context.dataStore.edit { prefs -> prefs[Keys.NOTIFICATION_PERMISSION_ASKED] = true }
     }
 }
