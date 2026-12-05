@@ -96,8 +96,11 @@ jobs:
           name: وصفتي الحلال v${{ env.VERSION_NAME }}
           target_commitish: ${{ github.sha }}
           body: |
+            **وصفتي الحلال** — تطبيق أندرويد يحوّل فيديوهات الطبخ (تيك توك، إنستغرام، يوتيوب) ومنشورات تيليجرام إلى وصفات عربية حلال، مع مخزون المطبخ وقائمة المقاضي.
+
             الإصدار ${{ env.VERSION_NAME }} (versionCode ${{ env.VERSION_CODE }}).
-            يمكن تثبيته من داخل التطبيق عبر زر "البحث عن تحديث" أو بتحميل ملف app-debug.apk المرفق.
+            للتثبيت: حمّل ملف `app-debug.apk` أدناه، أو استخدم زر "البحث عن تحديث" داخل التطبيق.
+            يحتاج التطبيق إلى مفتاح Gemini API مجاني من Google AI Studio يُدخل في الإعدادات.
           files: release/app-debug.apk
           make_latest: true
           draft: false
