@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -101,8 +104,16 @@ fun ChefScreen(
     val itemCount = (if (!hasApiKey) 1 else 0) + (if (messages.isEmpty()) 1 else 0) +
         messages.size + (if (busy) 1 else 0) + (if (error != null) 1 else 0)
 
+    // Keep the latest message in view when a message arrives and when the keyboard opens
+    // (the list gets shorter, so without this the newest messages would slide out of sight).
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
     LaunchedEffect(itemCount) {
         if (messages.isNotEmpty() && itemCount > 0) listState.animateScrollToItem(itemCount - 1)
+    }
+    // Follows the keyboard frame by frame while it slides open, so the last message stays
+    // just above the input bar.
+    LaunchedEffect(imeBottom) {
+        if (imeBottom > 0 && messages.isNotEmpty() && itemCount > 0) listState.scrollToItem(itemCount - 1, scrollOffset = 100_000)
     }
 
     fun send(text: String) {
@@ -112,6 +123,8 @@ fun ChefScreen(
     }
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        // imePadding() lifts the whole column (list + input bar) above the keyboard; the list
+        // takes the remaining height, so messages are never drawn under the keyboard.
         Column(modifier = Modifier.widthIn(max = 720.dp).fillMaxSize().imePadding()) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp),
@@ -134,7 +147,7 @@ fun ChefScreen(
 
             LazyColumn(
                 state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier.weight(1f).fillMaxWidth().testTag("chef_messages"),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {

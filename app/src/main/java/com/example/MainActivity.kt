@@ -16,6 +16,10 @@ import com.example.ui.components.ExtractionProgressCard
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Kitchen
@@ -163,6 +167,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WasfatiRootApp(viewModel: MainViewModel) {
     val navController = rememberNavController()
@@ -262,7 +267,10 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
         }
     }
     val currentRoute = navBackStackEntry?.destination?.route
-    val showBottomBar = currentRoute in setOf(
+    // While the keyboard is open the bottom tabs step aside, so a text field (e.g. the chef
+    // chat input) sits right above the keyboard instead of above a hidden navigation bar.
+    val imeVisible = WindowInsets.isImeVisible
+    val showBottomBar = !imeVisible && currentRoute in setOf(
         Routes.RECIPES, Routes.COOK_NOW, Routes.CHEF, Routes.SHOPPING, Routes.PANTRY, Routes.SETTINGS
     )
 
@@ -349,7 +357,14 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
-        Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+        // Consuming the Scaffold padding lets screens use imePadding() without counting the
+        // navigation bar twice: they only add the part of the keyboard that is not covered yet.
+        Column(
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .fillMaxSize()
+        ) {
             // Extraction keeps running when the sheet is closed; show its progress here.
             val runningExtraction = extractionState as? ExtractionUiState.Extracting
             if (runningExtraction != null && !showAddSheet) {
