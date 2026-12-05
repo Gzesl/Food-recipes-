@@ -7,6 +7,7 @@ import com.example.data.media.MediaAttachment
 import com.example.data.preferences.AppSettings
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -58,6 +59,8 @@ class GeminiRecipeExtractor(
                 val used = lastWorkingModel ?: model
                 val note = if (used != model) " (النموذج المختار غير متاح، تم استخدام $used)" else ""
                 Result.success("تم الاتصال بنجاح بالنموذج ($used)$note: ${text.take(40)}")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -188,6 +191,8 @@ $combinedText
                 post.urls.take(2).forEach { url ->
                     val ctx = try {
                         linkFetcher?.fetchContext(url, includeThumbnail = false)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         null
                     }
@@ -277,11 +282,11 @@ $enrichedPostsText
      * Tries [primaryModel] first, then the known fallbacks, and finally any Flash model the
      * API key can still use (from ListModels) when the others are retired or unavailable.
      */
-    private fun executeWithFallback(apiKey: String, primaryModel: String, payload: JSONObject): String {
+    private suspend fun executeWithFallback(apiKey: String, primaryModel: String, payload: JSONObject): String {
         val tried = mutableSetOf<String>()
         var lastError: GeminiApiException? = null
 
-        fun attempt(model: String): String? {
+        suspend fun attempt(model: String): String? {
             if (!tried.add(model)) return null
             return try {
                 executeGeminiCall(apiKey, model, payload).also { lastWorkingModel = model }
@@ -305,13 +310,13 @@ $enrichedPostsText
     }
 
     /** Lists Flash models that support generateContent for this key, lightest and newest first. */
-    private fun discoverAvailableModels(apiKey: String): List<String> = try {
+    private suspend fun discoverAvailableModels(apiKey: String): List<String> = try {
         val request = Request.Builder()
             .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
             .header("x-goog-api-key", apiKey)
             .get()
             .build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).await().use { response ->
             if (!response.isSuccessful) return emptyList()
             val models = JSONObject(response.body?.string().orEmpty()).optJSONArray("models") ?: JSONArray()
             (0 until models.length())
@@ -331,6 +336,8 @@ $enrichedPostsText
                         .thenBy { "preview" in it || "exp" in it }
                 )
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         emptyList()
     }
@@ -338,7 +345,7 @@ $enrichedPostsText
     private fun modelVersion(name: String): Double =
         Regex("gemini-(\\d+(?:\\.\\d+)?)").find(name)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
 
-    private fun executeGeminiCall(apiKey: String, model: String, payload: JSONObject): String {
+    private suspend fun executeGeminiCall(apiKey: String, model: String, payload: JSONObject): String {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
         val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val request = Request.Builder()
@@ -347,7 +354,7 @@ $enrichedPostsText
             .post(body)
             .build()
 
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).await().use { response ->
             val rawBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val msg = try {

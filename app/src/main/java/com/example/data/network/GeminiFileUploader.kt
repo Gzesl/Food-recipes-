@@ -12,9 +12,10 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
-import okio.source
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 /**
@@ -32,7 +33,32 @@ class GeminiFileUploader(
 
     data class UploadedFile(val uri: String, val mimeType: String)
 
-    suspend fun upload(apiKey: String, uri: Uri, mimeType: String, sizeBytes: Long): UploadedFile =
+    /** Uploads a file from the app cache (e.g. an extracted audio track). */
+    suspend fun upload(
+        apiKey: String,
+        file: File,
+        mimeType: String,
+        onProgress: (Float) -> Unit = {}
+    ): UploadedFile = upload(apiKey, mimeType, file.length(), onProgress) { file.inputStream() }
+
+    /** Uploads a picked/shared file. */
+    suspend fun upload(
+        apiKey: String,
+        uri: Uri,
+        mimeType: String,
+        sizeBytes: Long,
+        onProgress: (Float) -> Unit = {}
+    ): UploadedFile = upload(apiKey, mimeType, sizeBytes, onProgress) {
+        context.contentResolver.openInputStream(uri) ?: throw IOException("تعذر فتح الملف.")
+    }
+
+    private suspend fun upload(
+        apiKey: String,
+        mimeType: String,
+        sizeBytes: Long,
+        onProgress: (Float) -> Unit,
+        openStream: () -> InputStream
+    ): UploadedFile =
         withContext(Dispatchers.IO) {
             require(sizeBytes > 0) { "تعذر تحديد حجم الملف." }
             require(sizeBytes <= MAX_UPLOAD_BYTES) { "حجم الملف أكبر من الحد المسموح (2 جيجابايت)." }
@@ -51,7 +77,7 @@ class GeminiFileUploader(
                         .toRequestBody("application/json".toMediaType())
                 )
                 .build()
-            val uploadUrl = client.newCall(startRequest).execute().use { response ->
+            val uploadUrl = client.newCall(startRequest).await().use { response ->
                 if (!response.isSuccessful) throw uploadError(response.code)
                 response.header("x-goog-upload-url") ?: throw IOException("لم يُرجع الخادم رابط الرفع.")
             }
@@ -61,9 +87,22 @@ class GeminiFileUploader(
                 override fun contentType(): MediaType = mimeType.toMediaType()
                 override fun contentLength(): Long = sizeBytes
                 override fun writeTo(sink: BufferedSink) {
-                    val input = context.contentResolver.openInputStream(uri)
-                        ?: throw IOException("تعذر فتح ملف الفيديو.")
-                    input.source().use { sink.writeAll(it) }
+                    openStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var sent = 0L
+                        var lastPercent = -1
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            sink.write(buffer, 0, read)
+                            sent += read
+                            val percent = (sent * 100 / sizeBytes).toInt()
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                onProgress((sent.toFloat() / sizeBytes).coerceIn(0f, 1f))
+                            }
+                        }
+                    }
                 }
             }
             val uploadRequest = Request.Builder()
@@ -72,7 +111,7 @@ class GeminiFileUploader(
                 .header("X-Goog-Upload-Command", "upload, finalize")
                 .post(body)
                 .build()
-            var file = client.newCall(uploadRequest).execute().use { response ->
+            var file = client.newCall(uploadRequest).await().use { response ->
                 if (!response.isSuccessful) throw uploadError(response.code)
                 JSONObject(response.body?.string().orEmpty()).optJSONObject("file")
                     ?: throw IOException("استجابة رفع غير متوقعة.")
@@ -82,6 +121,7 @@ class GeminiFileUploader(
             val name = file.optString("name")
             var waitedMs = 0L
             while (file.optString("state") == "PROCESSING") {
+                onProgress(1f)
                 if (waitedMs >= MAX_PROCESSING_WAIT_MS) {
                     throw IOException("استغرقت معالجة الفيديو وقتاً طويلاً. حاول بمقطع أقصر.")
                 }
@@ -92,7 +132,7 @@ class GeminiFileUploader(
                     .header("x-goog-api-key", apiKey)
                     .get()
                     .build()
-                file = client.newCall(poll).execute().use { response ->
+                file = client.newCall(poll).await().use { response ->
                     if (!response.isSuccessful) throw uploadError(response.code)
                     JSONObject(response.body?.string().orEmpty())
                 }
@@ -118,7 +158,7 @@ class GeminiFileUploader(
     companion object {
         private const val BASE = "https://generativelanguage.googleapis.com"
         private const val MAX_UPLOAD_BYTES = 2L * 1024 * 1024 * 1024
-        private const val POLL_INTERVAL_MS = 2_000L
+        private const val POLL_INTERVAL_MS = 1_000L
         private const val MAX_PROCESSING_WAIT_MS = 180_000L
     }
 }
