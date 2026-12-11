@@ -54,6 +54,7 @@ import com.example.domain.StockMatchLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
@@ -209,9 +210,13 @@ class RecipeRepository(private val context: Context) {
         try {
             val attachments = mutableListOf<MediaAttachment>()
             try {
-                for (uri in mediaUris.take(4)) {
+                val (images, clips) = mediaUris.partition { mediaProcessor.describe(it).kind == MediaKind.IMAGE }
+                for (uri in clips.take(MAX_CLIPS)) {
                     attachments.addAll(prepareMedia(uri, settings.geminiApiKey.trim(), attachments, onProgress))
                 }
+                // Room left in the request after any video or sound sent inline.
+                val used = attachments.sumOf { it.base64Data.length }
+                attachments.addAll(prepareImages(images, (MAX_INLINE_IMAGE_CHARS - used).coerceAtLeast(2_000_000), onProgress))
             } finally {
                 audioExtractor.clearCache()
             }
@@ -615,6 +620,42 @@ class RecipeRepository(private val context: Context) {
      *   text, instead of uploading the whole video file;
      * - the full video is uploaded only if its sound cannot be copied out.
      */
+    /**
+     * Encodes many screenshots or step photos a few at a time, smaller when there are many,
+     * so the request stays within what the model accepts in one go. Each keeps its number so
+     * the steps stay in order.
+     */
+    private suspend fun prepareImages(
+        uris: List<Uri>,
+        inlineBudget: Int,
+        onProgress: (ExtractionProgress) -> Unit
+    ): List<MediaAttachment> = coroutineScope {
+        if (uris.isEmpty()) return@coroutineScope emptyList()
+        val picked = uris.take(MAX_IMAGES)
+        val side = when {
+            picked.size <= 8 -> 1280
+            picked.size <= 20 -> 1024
+            else -> 832
+        }
+        val out = mutableListOf<MediaAttachment>()
+        var budget = inlineBudget
+        var done = 0
+        onProgress(ExtractionProgress("جاري تجهيز الصور (0 من ${picked.size})…", 0f))
+        for (batch in picked.chunked(3)) {
+            val encoded = batch.map { uri ->
+                async(Dispatchers.IO) { mediaProcessor.encodeImageUri(uri, maxDimension = side, quality = 80) }
+            }.awaitAll()
+            for (att in encoded) {
+                done++
+                if (att == null || att.base64Data.length > budget) continue
+                budget -= att.base64Data.length
+                out += att.copy(label = "صورة $done من ${picked.size}")
+            }
+            onProgress(ExtractionProgress("جاري تجهيز الصور ($done من ${picked.size})…", done.toFloat() / picked.size))
+        }
+        out
+    }
+
     private suspend fun prepareMedia(
         uri: Uri,
         apiKey: String,
@@ -1127,5 +1168,11 @@ class RecipeRepository(private val context: Context) {
     private companion object {
         /** Typed text at least this long is treated as a recipe even if the link was blocked. */
         const val MIN_TYPED_RECIPE_CHARS = 40
+        /** Videos or sound clips read per recipe (each can be long). */
+        const val MAX_CLIPS = 2
+        /** Screenshots and step photos read per recipe. */
+        const val MAX_IMAGES = 60
+        /** About 14 MB of images inline, below the model's per-request limit. */
+        const val MAX_INLINE_IMAGE_CHARS = 14_000_000
     }
 }

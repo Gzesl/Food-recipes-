@@ -181,7 +181,11 @@ class VideoMediaProcessor(private val context: Context) {
             )
         } else null
 
-    suspend fun encodeImageUri(uri: Uri): MediaAttachment? = withContext(Dispatchers.IO) {
+    suspend fun encodeImageUri(
+        uri: Uri,
+        maxDimension: Int = 1024,
+        quality: Int = 82
+    ): MediaAttachment? = withContext(Dispatchers.IO) {
         try {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { stream ->
@@ -199,8 +203,8 @@ class VideoMediaProcessor(private val context: Context) {
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
             } ?: return@withContext null
 
-            val scaled = scaleBitmap(bitmap, maxDimension = 1024)
-            val bytes = compressJpeg(scaled, quality = 82)
+            val scaled = scaleBitmap(bitmap, maxDimension = maxDimension)
+            val bytes = compressJpeg(scaled, quality = quality)
             if (scaled !== bitmap) scaled.recycle()
             bitmap.recycle()
 

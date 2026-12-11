@@ -135,7 +135,7 @@ fun RecipeDetailScreen(
     BackHandler { onBack() }
 
     val mediaPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+        ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         val id = detail?.data?.recipe?.id
         if (uris.isNotEmpty() && id != null) onAttachMedia(id, uris)

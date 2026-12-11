@@ -1,5 +1,12 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyRow
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -191,7 +198,8 @@ fun AddRecipeBottomSheet(
     val clipboard = LocalClipboardManager.current
 
     val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
+        // No small cap: the phone's own limit applies, and more can be added in later picks.
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         selectedUris.addAll(uris.filter { it !in selectedUris })
     }
@@ -323,7 +331,7 @@ fun AddRecipeBottomSheet(
                 ) {
                     Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("إرفاق صور / لقطات شاشة")
+                    Text(if (selectedUris.isEmpty()) "إرفاق صور / لقطات شاشة" else "إضافة صور أخرى")
                 }
 
                 OutlinedButton(
@@ -338,34 +346,12 @@ fun AddRecipeBottomSheet(
             }
 
             if (selectedUris.isNotEmpty()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "تم إرفاق ${selectedUris.size} ملف وسائط لقراءة النص الداخلي (OCR)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        IconButton(
-                            onClick = { selectedUris.clear() },
-                            enabled = !isLoading,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Close,
-                                contentDescription = "إزالة المرفقات",
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
+                AttachedMediaStrip(
+                    uris = selectedUris,
+                    enabled = !isLoading,
+                    onRemove = { selectedUris.remove(it) },
+                    onClear = { selectedUris.clear() }
+                )
             }
 
             when (extractionState) {
@@ -561,3 +547,89 @@ fun ExtractionProgressCard(
         }
     }
 }
+
+/**
+ * The files attached for extraction: a count, then a scrollable strip of thumbnails where
+ * each one can be removed on its own. More can be added with further picks.
+ */
+@Composable
+private fun AttachedMediaStrip(
+    uris: List<Uri>,
+    enabled: Boolean,
+    onRemove: (Uri) -> Unit,
+    onClear: () -> Unit
+) {
+    val context = LocalContext.current
+    val kinds = remember(uris.toList()) {
+        uris.associateWith { context.contentResolver.getType(it).orEmpty() }
+    }
+    val videos = kinds.values.count { it.startsWith("video/") || it.startsWith("audio/") }
+    val images = uris.size - videos
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().testTag("attached_media_strip")
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = listOfNotNull(
+                        images.takeIf { it > 0 }?.let { "$it صورة" },
+                        videos.takeIf { it > 0 }?.let { "$it مقطع" }
+                    ).joinToString(" • ") + " — تُقرأ كلها وتُحفظ مع الوصفة",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onClear, enabled = enabled) { Text("إزالة الكل") }
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(uris, key = { it.toString() }) { uri ->
+                    val isClip = kinds[uri].orEmpty().let { it.startsWith("video/") || it.startsWith("audio/") }
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                    ) {
+                        if (isClip) {
+                            Icon(
+                                Icons.Default.VideoFile,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.align(Alignment.Center).size(28.dp)
+                            )
+                        } else {
+                            AsyncImage(
+                                model = uri,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.matchParentSize()
+                            )
+                        }
+                        if (enabled) {
+                            Surface(
+                                onClick = { onRemove(uri) },
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
+                                modifier = Modifier.align(Alignment.TopStart).padding(3.dp).size(20.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "إزالة",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

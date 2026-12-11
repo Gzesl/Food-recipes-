@@ -413,7 +413,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     when {
                         media == null -> "تعذر قراءة الملف المختار."
                         media.video != null -> "حُفظ المقطع مع الوصفة للرجوع إليه أثناء الطبخ"
-                        else -> "حُفظت الصور مع الوصفة"
+                        uris.size > 1 -> "حُفظت ${uris.size} صورة مع الوصفة"
+                        else -> "حُفظت الصورة مع الوصفة"
                     }
                 )
             } finally {
