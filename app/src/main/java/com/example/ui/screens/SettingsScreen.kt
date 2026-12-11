@@ -115,6 +115,7 @@ fun SettingsScreen(
     onScanDuplicates: () -> Unit = {},
     onConfirmRemoveDuplicates: () -> Unit = {},
     onDismissDuplicates: () -> Unit = {},
+    onSaveVideoExtractor: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -397,6 +398,37 @@ fun SettingsScreen(
                         }
 
                         BulkImportUiState.Idle -> Unit
+                    }
+                }
+            }
+
+            item {
+                SectionCard(title = "تنزيل الفيديو من الروابط") {
+                    var extractorInput by remember(settings.videoExtractorEndpoint) {
+                        mutableStateOf(settings.videoExtractorEndpoint)
+                    }
+                    Text(
+                        text = "عند لصق رابط TikTok أو Instagram أو مشاركته يُنزَّل المقطع تلقائياً ويُحفظ مع الوصفة. " +
+                            "إن كان لديك خادم تنزيل خاص (متوافق مع cobalt، أو عنوان فيه {url}) أضفه هنا ليُجرَّب أولاً. اتركه فارغاً لاستخدام التنزيل المدمج.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = extractorInput,
+                        onValueChange = { extractorInput = it },
+                        label = { Text("خادم التنزيل (اختياري)") },
+                        placeholder = { Text("https://…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("video_extractor_field")
+                    )
+                    OutlinedButton(
+                        onClick = { onSaveVideoExtractor(extractorInput) },
+                        enabled = extractorInput.trim() != settings.videoExtractorEndpoint,
+                        modifier = Modifier.fillMaxWidth().testTag("save_video_extractor")
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("حفظ")
                     }
                 }
             }

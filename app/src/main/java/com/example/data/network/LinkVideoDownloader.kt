@@ -13,7 +13,11 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.net.URLEncoder
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -50,6 +54,9 @@ class LinkVideoDownloader(private val context: Context) {
         .cookieJar(cookies)
         .build()
 
+    /** Extractor servers can take a while to fetch and repackage the video. */
+    private val extractorClient = client.newBuilder().readTimeout(90, TimeUnit.SECONDS).build()
+
     private val dir: File get() = File(context.cacheDir, DIR).apply { mkdirs() }
 
     /** Whether the app tries to fetch the video of this kind of link. */
@@ -59,38 +66,94 @@ class LinkVideoDownloader(private val context: Context) {
         return lower.startsWith("http")
     }
 
-    /** Video addresses found in the pages the site serves without signing in. */
-    suspend fun resolve(url: String): List<VideoSource> = withContext(Dispatchers.IO) {
-        val found = mutableListOf<VideoSource>()
-        val referer = mapOf("Referer" to url)
+    /** Follows share links (instagram.com/share/…, vm.tiktok.com/…) to the real post. */
+    suspend fun followRedirects(url: String): String = withContext(Dispatchers.IO) {
+        if (!VideoLinkParser.needsRedirect(url)) return@withContext url
         try {
-            when {
-                SocialLinks.isInstagram(url) -> {
-                    SocialLinks.instagramEmbedUrl(url)?.let { embed ->
-                        found += VideoLinkParser.instagramVideoUrls(page(embed, MOBILE_UA)).map { VideoSource(it, referer) }
-                    }
-                    if (found.isEmpty()) {
-                        found += VideoLinkParser.instagramVideoUrls(page(url, CRAWLER_UA)).map { VideoSource(it, referer) }
-                    }
+            val req = Request.Builder().url(url).header("User-Agent", MOBILE_UA).build()
+            client.newCall(req).execute().use { resp -> resp.request.url.toString() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    /**
+     * Asks the user's own extractor server for the video. A cobalt-compatible server gets the
+     * link as JSON; an address with {url} in it is called with the link filled in and may
+     * answer with the video itself or with JSON that points to it.
+     */
+    suspend fun resolveWithExtractor(endpoint: String, url: String): List<VideoSource> = withContext(Dispatchers.IO) {
+        val base = endpoint.trim()
+        if (!base.startsWith("http")) return@withContext emptyList()
+        try {
+            val encoded = URLEncoder.encode(url, "UTF-8")
+            val template = VideoLinkParser.extractorTemplateUrl(base, encoded)
+            val request = if (template != null) {
+                Request.Builder().url(template).header("User-Agent", MOBILE_UA)
+                    .header("Accept", "application/json,video/*;q=0.9,*/*;q=0.8").build()
+            } else {
+                val body = JSONObject().put("url", url).put("videoQuality", "720").toString()
+                Request.Builder().url(base)
+                    .header("Accept", "application/json")
+                    .post(body.toRequestBody("application/json".toMediaType()))
+                    .build()
+            }
+            extractorClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext emptyList()
+                val type = resp.header("Content-Type").orEmpty().lowercase()
+                // The service streamed the video straight back: download it from the same address.
+                if (template != null && (type.startsWith("video/") || "octet-stream" in type)) {
+                    return@withContext listOf(VideoSource(template))
                 }
-                SocialLinks.isTikTok(url) -> {
-                    val headers = mapOf("Referer" to "https://www.tiktok.com/")
-                    found += VideoLinkParser.tiktokVideoUrls(page(url, DESKTOP_UA)).map { VideoSource(it, headers) }
-                    if (found.isEmpty()) {
-                        SocialLinks.tiktokVideoId(url)?.let { id ->
-                            found += VideoLinkParser.tiktokVideoUrls(page("https://www.tiktok.com/embed/v2/$id", DESKTOP_UA))
-                                .map { VideoSource(it, headers) }
-                        }
-                    }
-                }
-                else -> {
-                    val pageUrl = VideoLinkParser.telegramEmbedUrl(url) ?: url
-                    found += VideoLinkParser.genericVideoUrls(page(pageUrl, MOBILE_UA)).map { VideoSource(it, referer) }
-                }
+                val text = resp.body?.string()?.take(500_000).orEmpty()
+                VideoLinkParser.extractorResponseUrls(text).map { VideoSource(it) }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Video addresses found in the pages the site serves without signing in. */
+    suspend fun resolve(url: String): List<VideoSource> = withContext(Dispatchers.IO) {
+        val found = mutableListOf<VideoSource>()
+        val referer = mapOf("Referer" to url)
+        fun tryPage(pageUrl: String, userAgent: String, parse: (String) -> List<String>, headers: Map<String, String> = referer) {
+            if (found.isNotEmpty()) return
+            try {
+                found += parse(page(pageUrl, userAgent)).map { VideoSource(it, headers) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Blocked or changed: the next way is tried.
+            }
+        }
+        when {
+            SocialLinks.isInstagram(url) -> {
+                val parse = VideoLinkParser::instagramVideoUrls
+                SocialLinks.instagramEmbedUrl(url)?.let { embed ->
+                    tryPage(embed, MOBILE_UA, parse)
+                    tryPage(embed.replace("/captioned/", "/"), DESKTOP_UA, parse)
+                }
+                tryPage(url, CRAWLER_UA, parse)
+                SocialLinks.instagramCode(url)?.let { code ->
+                    tryPage("https://www.instagram.com/p/$code/?__a=1&__d=dis", MOBILE_UA, parse)
+                }
+            }
+            SocialLinks.isTikTok(url) -> {
+                val parse = VideoLinkParser::tiktokVideoUrls
+                val headers = mapOf("Referer" to "https://www.tiktok.com/")
+                tryPage(url, DESKTOP_UA, parse, headers)
+                tryPage(url, MOBILE_UA, parse, headers)
+                SocialLinks.tiktokVideoId(url)?.let { id ->
+                    tryPage("https://www.tiktok.com/embed/v2/$id", DESKTOP_UA, parse, headers)
+                    tryPage("https://m.tiktok.com/v/$id.html", MOBILE_UA, parse, headers)
+                }
+            }
+            else -> tryPage(VideoLinkParser.telegramEmbedUrl(url) ?: url, MOBILE_UA, VideoLinkParser::genericVideoUrls)
         }
         found.distinctBy { it.url }
     }

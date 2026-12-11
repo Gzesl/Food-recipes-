@@ -25,6 +25,8 @@ import com.example.data.media.RecipeImageStore
 import com.example.data.media.RecipeMedia
 import com.example.data.media.RecipeMediaStore
 import com.example.data.media.StagedMedia
+import com.example.data.media.PreparedShare
+import com.example.data.media.SharedMediaIntake
 import com.example.data.media.VideoMediaProcessor
 import com.example.data.network.CartSection
 import com.example.data.network.ChefReply
@@ -98,6 +100,7 @@ class RecipeRepository(private val context: Context) {
     private val photoFinder = DishPhotoFinder()
     private val videoDownloader = LinkVideoDownloader(context).also { it.clearOld() }
     private val videoSniffer = WebVideoSniffer(context)
+    private val sharedIntake = SharedMediaIntake(context)
     val geminiExtractor = GeminiRecipeExtractor()
     val telegramParser = TelegramExportParser(context)
     val backupManager = BackupManager(context, db)
@@ -145,30 +148,58 @@ class RecipeRepository(private val context: Context) {
         keepMedia: Boolean = true,
         autoDownloadVideo: Boolean = true,
         onProgress: (ExtractionProgress) -> Unit = {}
+    ): Long {
+        val share = if (mediaUris.isEmpty()) PreparedShare(emptyList()) else sharedIntake.prepare(mediaUris)
+        try {
+            // The same video shared again (from a Telegram bot or a downloader) opens the saved recipe.
+            val fingerprint = if (sourcePostId.isBlank()) {
+                share.uris.firstOrNull { sharedIntake.isVideo(it) }?.let { sharedIntake.fingerprint(it) }
+            } else null
+            if (fingerprint != null) {
+                val known = settingsStore.recipeForSharedMedia(fingerprint)
+                if (known != null && recipeDao.getRecipeById(known) != null) return known
+            }
+            val id = extractAndSave(inputTextOrUrl, share.uris, sourcePostId, keepMedia, autoDownloadVideo, onProgress)
+            if (fingerprint != null) settingsStore.rememberSharedMedia(fingerprint, id)
+            return id
+        } finally {
+            sharedIntake.delete(share)
+        }
+    }
+
+    private suspend fun extractAndSave(
+        inputTextOrUrl: String,
+        providedUris: List<Uri>,
+        sourcePostId: String,
+        keepMedia: Boolean,
+        autoDownloadVideo: Boolean,
+        onProgress: (ExtractionProgress) -> Unit
     ): Long = coroutineScope {
         val settings = settingsStore.getSnapshot()
         require(settings.geminiApiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
         }
-        val url = linkFetcher.extractFirstUrl(inputTextOrUrl)
-        if (url != null) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
+        val typedUrl = linkFetcher.extractFirstUrl(inputTextOrUrl)
+        if (typedUrl != null) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
+        // Share links (instagram.com/share/…, vm.tiktok.com/…) only redirect to the post.
+        val url = typedUrl?.let { videoDownloader.followRedirects(it) }
         val linkCtx = if (url != null) linkFetcher.fetchContext(url) else null
 
         // Already saved from this link: open it instead of downloading and reading it again.
-        if (linkCtx != null && mediaUris.isEmpty() && sourcePostId.isBlank()) {
+        if (linkCtx != null && providedUris.isEmpty() && sourcePostId.isBlank()) {
             val known = recipeDao.findBySourceUrl(linkCtx.url) ?: recipeDao.findBySourceUrl(url.orEmpty())
             if (known != null) return@coroutineScope known.id
         }
 
         // Fetch the video behind the link, so the user doesn't have to save it first.
-        val downloaded = if (linkCtx != null && mediaUris.isEmpty() && autoDownloadVideo) {
-            downloadLinkVideo(linkCtx.url, linkCtx.platform, onProgress)
+        val downloaded = if (linkCtx != null && providedUris.isEmpty() && autoDownloadVideo) {
+            downloadLinkVideo(linkCtx.url, linkCtx.platform, settings.videoExtractorEndpoint, onProgress)
         } else null
-        val mediaUris = if (downloaded != null) listOf(downloaded.uri) else mediaUris
+        val mediaUris = if (downloaded != null) listOf(downloaded.uri) else providedUris
 
         // A bare Instagram/TikTok link whose page was blocked holds nothing to extract.
         if (linkCtx != null && linkCtx.isSocialVideo && mediaUris.isEmpty() && !linkCtx.hasUsefulText &&
-            inputTextOrUrl.replace(url.orEmpty(), "").trim().length < MIN_TYPED_RECIPE_CHARS
+            inputTextOrUrl.replace(typedUrl.orEmpty(), "").trim().length < MIN_TYPED_RECIPE_CHARS
         ) {
             throw LinkContentUnavailableException(linkCtx.platform, linkCtx.url)
         }
@@ -231,15 +262,24 @@ class RecipeRepository(private val context: Context) {
     private suspend fun downloadLinkVideo(
         url: String,
         platform: String,
+        extractorEndpoint: String,
         onProgress: (ExtractionProgress) -> Unit
     ): DownloadedVideo? {
-        if (!videoDownloader.canTry(url)) return null
+        // YouTube is only fetched through the user's extractor server; captions cover it otherwise.
+        if (extractorEndpoint.isBlank() && !videoDownloader.canTry(url)) return null
         val name = if (platform == "Instagram" || platform == "TikTok") "فيديو $platform" else "الفيديو"
         val progress: (Float?) -> Unit = { f ->
             val pct = f?.let { " ${(it * 100).toInt()}٪" }.orEmpty()
             onProgress(ExtractionProgress("جاري تنزيل $name…$pct", f))
         }
         return try {
+            // The user's own extractor server, when set, is the most dependable way.
+            val viaExtractor = if (extractorEndpoint.isNotBlank()) {
+                onProgress(ExtractionProgress("جاري طلب $name من خادم التنزيل…"))
+                videoDownloader.download(url, videoDownloader.resolveWithExtractor(extractorEndpoint, url), progress)
+            } else null
+            if (viaExtractor != null) return viaExtractor
+            if (!videoDownloader.canTry(url)) return null
             onProgress(ExtractionProgress("جاري البحث عن $name…"))
             videoDownloader.download(url, videoDownloader.resolve(url), progress)
                 ?: run {

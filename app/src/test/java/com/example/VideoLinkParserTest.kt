@@ -60,4 +60,27 @@ class VideoLinkParserTest {
         assertEquals("https://t.me/chefchannel/123?embed=1&mode=tme", VideoLinkParser.telegramEmbedUrl("https://t.me/chefchannel/123"))
         assertEquals(null, VideoLinkParser.telegramEmbedUrl("https://t.me/chefchannel"))
     }
+
+    @Test
+    fun extractorAnswers() {
+        assertEquals(
+            listOf("https://cobalt.example/tunnel?id=abc&exp=1"),
+            VideoLinkParser.extractorResponseUrls("""{"status":"tunnel","url":"https://cobalt.example/tunnel?id=abc&exp=1","filename":"x.mp4"}""")
+        )
+        val picker = """{"status":"picker","picker":[{"type":"photo","url":"https://cdn/x.jpg"},{"type":"video","url":"https://cdn/v.mp4"}]}"""
+        assertEquals("https://cdn/v.mp4", VideoLinkParser.extractorResponseUrls(picker).first())
+        assertTrue(VideoLinkParser.extractorResponseUrls("""{"status":"error","error":{"code":"x"}}""").isEmpty())
+        assertEquals(
+            "https://dl.example/api?link=https%3A%2F%2Ft",
+            VideoLinkParser.extractorTemplateUrl("https://dl.example/api?link={url}", "https%3A%2F%2Ft")
+        )
+        assertEquals(null, VideoLinkParser.extractorTemplateUrl("https://cobalt.example/", "x"))
+    }
+
+    @Test
+    fun shareLinksNeedRedirect() {
+        assertTrue(VideoLinkParser.needsRedirect("https://www.instagram.com/share/reel/BAabc123/"))
+        assertTrue(VideoLinkParser.needsRedirect("https://vm.tiktok.com/ZMabc/"))
+        assertFalse(VideoLinkParser.needsRedirect("https://www.instagram.com/reel/ABC/"))
+    }
 }

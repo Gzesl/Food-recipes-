@@ -1073,6 +1073,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveVideoExtractorEndpoint(endpoint: String) {
+        val value = endpoint.trim()
+        if (value.isNotEmpty() && !value.startsWith("https://") && !value.startsWith("http://")) {
+            _snackbarEvents.tryEmit("أدخل عنواناً يبدأ بـ https://")
+            return
+        }
+        viewModelScope.launch {
+            repository.settingsStore.saveVideoExtractorEndpoint(value)
+            _snackbarEvents.tryEmit(if (value.isEmpty()) "سيُستخدم التنزيل المدمج فقط" else "تم حفظ خادم تنزيل الفيديو")
+        }
+    }
+
     fun testGeminiConnection(apiKey: String, model: String) {
         viewModelScope.launch {
             _apiTestState.value = ApiTestUiState.Testing

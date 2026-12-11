@@ -29,7 +29,9 @@ data class AppSettings(
     val lastUpdateCheckMillis: Long = 0L,
     val latestKnownTag: String = "",
     val notifiedTag: String = "",
-    val notificationPermissionAsked: Boolean = false
+    val notificationPermissionAsked: Boolean = false,
+    /** Optional video extractor server (cobalt-compatible, or a URL with {url} in it). */
+    val videoExtractorEndpoint: String = ""
 ) {
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -73,6 +75,8 @@ class SettingsStore(private val context: Context) {
         val COOK_NOW_ASSUME_STAPLES = booleanPreferencesKey("cook_now_assume_staples")
         val TASTE_PROFILE = stringPreferencesKey("taste_profile_v1")
         val CUSTOM_CATALOG = stringPreferencesKey("custom_catalog_items_v1")
+        val VIDEO_EXTRACTOR_ENDPOINT = stringPreferencesKey("video_extractor_endpoint")
+        val SHARED_MEDIA_INDEX = stringPreferencesKey("shared_media_index_v1")
     }
 
     /** "ملف ذائقتك", kept only on this device. */
@@ -168,7 +172,8 @@ class SettingsStore(private val context: Context) {
             lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK] ?: 0L,
             latestKnownTag = prefs[Keys.LATEST_KNOWN_TAG] ?: "",
             notifiedTag = prefs[Keys.NOTIFIED_TAG] ?: "",
-            notificationPermissionAsked = prefs[Keys.NOTIFICATION_PERMISSION_ASKED] ?: false
+            notificationPermissionAsked = prefs[Keys.NOTIFICATION_PERMISSION_ASKED] ?: false,
+            videoExtractorEndpoint = prefs[Keys.VIDEO_EXTRACTOR_ENDPOINT] ?: ""
         )
     }
 
@@ -215,5 +220,35 @@ class SettingsStore(private val context: Context) {
 
     suspend fun markNotificationPermissionAsked() {
         context.dataStore.edit { prefs -> prefs[Keys.NOTIFICATION_PERMISSION_ASKED] = true }
+    }
+
+    suspend fun saveVideoExtractorEndpoint(endpoint: String) {
+        context.dataStore.edit { prefs -> prefs[Keys.VIDEO_EXTRACTOR_ENDPOINT] = endpoint.trim() }
+    }
+
+    /** Recipe saved from a shared video file, by the file's fingerprint. */
+    suspend fun recipeForSharedMedia(fingerprint: String): Long? =
+        decodeIndex(context.dataStore.data.first()[Keys.SHARED_MEDIA_INDEX])[fingerprint]
+
+    suspend fun rememberSharedMedia(fingerprint: String, recipeId: Long) {
+        context.dataStore.edit { prefs ->
+            // The newest few hundred are enough to catch the same video shared twice.
+            val index = decodeIndex(prefs[Keys.SHARED_MEDIA_INDEX]).toMutableMap()
+            index.remove(fingerprint)
+            index[fingerprint] = recipeId
+            val kept = index.entries.toList().takeLast(400)
+            prefs[Keys.SHARED_MEDIA_INDEX] = JSONObject().apply { kept.forEach { put(it.key, it.value) } }.toString()
+        }
+    }
+
+    private fun decodeIndex(text: String?): LinkedHashMap<String, Long> {
+        val out = LinkedHashMap<String, Long>()
+        if (text.isNullOrBlank()) return out
+        try {
+            val o = JSONObject(text)
+            o.keys().forEach { k -> out[k] = o.optLong(k) }
+        } catch (_: Exception) {
+        }
+        return out
     }
 }

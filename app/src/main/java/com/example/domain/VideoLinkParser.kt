@@ -34,6 +34,39 @@ object VideoLinkParser {
             quotedMp4(html)
     )
 
+    /** Keys under which extractor services (cobalt, yt-dlp front ends and the like) return the video. */
+    private val EXTRACTOR_KEYS = listOf(
+        "url", "download_url", "downloadUrl", "video_url", "videoUrl", "video", "play", "hdplay",
+        "nwm_video_url", "nwm_video_url_HQ", "playAddr", "src", "link"
+    )
+
+    /** Video addresses in an extractor service's JSON answer, best first. Empty when it reports an error. */
+    fun extractorResponseUrls(json: String): List<String> {
+        if (Regex(""""status"\s*:\s*"error"""").containsMatchIn(json)) return emptyList()
+        val all = EXTRACTOR_KEYS.flatMap { jsonValues(json, it) }
+        // A picker lists photos and videos; prefer the videos.
+        val pickedVideos = Regex("""\{[^{}]*"type"\s*:\s*"video"[^{}]*}""").findAll(json)
+            .flatMap { jsonValues(it.value, "url") }.toList()
+        return clean(pickedVideos + all).filterNot { isImage(it) }
+    }
+
+    /** The extractor address with the post's link put in place of {url}, or null for a cobalt-style server. */
+    fun extractorTemplateUrl(endpoint: String, encodedLink: String): String? =
+        if ("{url}" in endpoint) endpoint.replace("{url}", encodedLink) else null
+
+    /** Instagram's share links (instagram.com/share/...) only redirect to the real post. */
+    fun needsRedirect(url: String): Boolean {
+        val lower = url.lowercase()
+        return ("instagram.com/share/" in lower) ||
+            Regex("""https?://(vm|vt)\.tiktok\.com/""").containsMatchIn(lower) ||
+            "tiktok.com/t/" in lower
+    }
+
+    private fun isImage(url: String): Boolean {
+        val path = url.lowercase().substringBefore('?')
+        return path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") || path.endsWith(".webp")
+    }
+
     /** Telegram public posts show their video on the embed version of the page. */
     fun telegramEmbedUrl(url: String): String? {
         val m = Regex("""https?://(?:www\.)?t\.me/(s/)?([A-Za-z0-9_]{4,})/(\d+)""").find(url) ?: return null

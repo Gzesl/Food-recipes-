@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
+import com.example.domain.SocialLinks
 import com.example.ui.components.ExtractionProgressCard
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.clickable
@@ -237,6 +238,16 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
         if (pendingShare != null) {
             showAddSheet = true
         }
+    }
+
+    // A shared video, photos or post link goes straight into extraction, no extra tap needed.
+    var autoStartedShare by remember { mutableStateOf<PendingSharePayload?>(null) }
+    LaunchedEffect(pendingShare, settings.geminiApiKey) {
+        val share = pendingShare ?: return@LaunchedEffect
+        if (share === autoStartedShare || settings.geminiApiKey.isBlank() || viewModel.isExtracting) return@LaunchedEffect
+        if (share.mediaUris.isEmpty() && SocialLinks.firstUrl(share.text) == null) return@LaunchedEffect
+        autoStartedShare = share
+        viewModel.extractSingleRecipe(share.text, share.mediaUris)
     }
 
     LaunchedEffect(extractionState) {
@@ -517,6 +528,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onScanDuplicates = viewModel::scanDuplicateRecipes,
                         onConfirmRemoveDuplicates = viewModel::confirmRemoveDuplicates,
                         onDismissDuplicates = viewModel::dismissDuplicates,
+                        onSaveVideoExtractor = viewModel::saveVideoExtractorEndpoint,
                         onSetPeriodicUpdates = viewModel::setPeriodicUpdatesEnabled,
                         onCheckUpdatesNow = viewModel::checkForUpdatesNow,
                         onDownloadUpdate = viewModel::downloadAndInstallUpdate,
