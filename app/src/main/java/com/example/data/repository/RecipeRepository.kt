@@ -35,6 +35,9 @@ import com.example.data.network.ExtractedRecipeResult
 import com.example.data.network.GeminiFileUploader
 import com.example.data.network.GeminiRecipeExtractor
 import com.example.data.network.LinkMetadataFetcher
+import com.example.data.network.DownloadedVideo
+import com.example.data.network.LinkVideoDownloader
+import com.example.data.network.WebVideoSniffer
 import com.example.data.network.TelegramPostInput
 import com.example.data.preferences.SettingsStore
 import com.example.domain.BuiltInSuggestions
@@ -75,8 +78,8 @@ data class CookedDeductionSummary(
  * instead of guessing a recipe from the link alone.
  */
 class LinkContentUnavailableException(val platform: String, val url: String) : Exception(
-    "لم يسمح $platform بقراءة هذا المنشور مباشرة (قد يكون خاصاً أو يتطلب تسجيل الدخول). " +
-        "نزّل المقطع وأرفقه، أو أرفق لقطات شاشة، أو الصق نص الوصفة."
+    "حاول التطبيق تنزيل المقطع تلقائياً، لكن $platform لم يسمح به ولا بقراءة المنشور " +
+        "(قد يكون خاصاً أو يتطلب تسجيل الدخول). أرفق المقطع بعد حفظه، أو لقطات شاشة، أو الصق نص الوصفة."
 )
 
 /** A step of recipe extraction; [fraction] is set while a file is being uploaded. */
@@ -93,6 +96,8 @@ class RecipeRepository(private val context: Context) {
     private val imageStore = RecipeImageStore(context)
     private val mediaStore = RecipeMediaStore(context).also { it.cleanStaleStaging() }
     private val photoFinder = DishPhotoFinder()
+    private val videoDownloader = LinkVideoDownloader(context).also { it.clearOld() }
+    private val videoSniffer = WebVideoSniffer(context)
     val geminiExtractor = GeminiRecipeExtractor()
     val telegramParser = TelegramExportParser(context)
     val backupManager = BackupManager(context, db)
@@ -138,6 +143,7 @@ class RecipeRepository(private val context: Context) {
         mediaUris: List<Uri> = emptyList(),
         sourcePostId: String = "",
         keepMedia: Boolean = true,
+        autoDownloadVideo: Boolean = true,
         onProgress: (ExtractionProgress) -> Unit = {}
     ): Long = coroutineScope {
         val settings = settingsStore.getSnapshot()
@@ -147,6 +153,18 @@ class RecipeRepository(private val context: Context) {
         val url = linkFetcher.extractFirstUrl(inputTextOrUrl)
         if (url != null) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
         val linkCtx = if (url != null) linkFetcher.fetchContext(url) else null
+
+        // Already saved from this link: open it instead of downloading and reading it again.
+        if (linkCtx != null && mediaUris.isEmpty() && sourcePostId.isBlank()) {
+            val known = recipeDao.findBySourceUrl(linkCtx.url) ?: recipeDao.findBySourceUrl(url.orEmpty())
+            if (known != null) return@coroutineScope known.id
+        }
+
+        // Fetch the video behind the link, so the user doesn't have to save it first.
+        val downloaded = if (linkCtx != null && mediaUris.isEmpty() && autoDownloadVideo) {
+            downloadLinkVideo(linkCtx.url, linkCtx.platform, onProgress)
+        } else null
+        val mediaUris = if (downloaded != null) listOf(downloaded.uri) else mediaUris
 
         // A bare Instagram/TikTok link whose page was blocked holds nothing to extract.
         if (linkCtx != null && linkCtx.isSocialVideo && mediaUris.isEmpty() && !linkCtx.hasUsefulText &&
@@ -200,6 +218,41 @@ class RecipeRepository(private val context: Context) {
             staging.cancel()
             discardStaging(staging)
             throw e
+        } finally {
+            // The recipe keeps its own copy; the download itself isn't needed any more.
+            videoDownloader.delete(downloaded)
+        }
+    }
+
+    /**
+     * Finds and downloads the video of a shared link: first from the data the site serves
+     * openly, then by letting a hidden browser play the post. Null when the site keeps it private.
+     */
+    private suspend fun downloadLinkVideo(
+        url: String,
+        platform: String,
+        onProgress: (ExtractionProgress) -> Unit
+    ): DownloadedVideo? {
+        if (!videoDownloader.canTry(url)) return null
+        val name = if (platform == "Instagram" || platform == "TikTok") "فيديو $platform" else "الفيديو"
+        val progress: (Float?) -> Unit = { f ->
+            val pct = f?.let { " ${(it * 100).toInt()}٪" }.orEmpty()
+            onProgress(ExtractionProgress("جاري تنزيل $name…$pct", f))
+        }
+        return try {
+            onProgress(ExtractionProgress("جاري البحث عن $name…"))
+            videoDownloader.download(url, videoDownloader.resolve(url), progress)
+                ?: run {
+                    // Plain web pages rarely hide a video behind the player; only social posts are worth it.
+                    if (platform != "Instagram" && platform != "TikTok") return null
+                    onProgress(ExtractionProgress("جاري فتح المنشور لتنزيل $name…"))
+                    val sniffed = videoSniffer.find(url) ?: return null
+                    videoDownloader.download(url, listOf(sniffed), progress)
+                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
 
