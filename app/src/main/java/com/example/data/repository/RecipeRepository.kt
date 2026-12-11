@@ -246,6 +246,8 @@ class RecipeRepository(private val context: Context) {
 
     suspend fun deleteRecipeVideo(recipeId: Long) = mediaStore.deleteVideo(recipeId)
 
+    suspend fun pruneRecipeMedia() = mediaStore.pruneExcept(recipeDao.allRecipeIds().toSet())
+
     suspend fun deleteRecipeImage(recipeId: Long, file: File) = mediaStore.deleteImage(recipeId, file)
 
     private suspend fun replaceThumbnail(recipeId: Long, saved: String) {

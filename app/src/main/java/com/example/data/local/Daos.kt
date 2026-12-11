@@ -68,6 +68,9 @@ interface RecipeDao {
     @Query("SELECT * FROM recipes WHERE thumbnailUri = ''")
     suspend fun findWithoutPhoto(): List<RecipeEntity>
 
+    @Query("SELECT id FROM recipes")
+    suspend fun allRecipeIds(): List<Long>
+
     @Query("SELECT titleAr FROM recipes WHERE isSuggested = 1")
     suspend fun suggestedTitles(): List<String>
 

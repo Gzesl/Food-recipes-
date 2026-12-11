@@ -148,6 +148,14 @@ class RecipeMediaStore(private val context: Context) {
         recipeDir(recipeId).deleteRecursively()
     }
 
+    /** Removes media of recipes that no longer exist (deleted, or replaced by a backup restore). */
+    suspend fun pruneExcept(recipeIds: Set<Long>) = withContext(Dispatchers.IO) {
+        root.listFiles()?.forEach { dir ->
+            val id = dir.name.toLongOrNull() ?: return@forEach
+            if (id !in recipeIds) dir.deleteRecursively()
+        }
+    }
+
     /** Removes staging folders left behind by an interrupted extraction. */
     fun cleanStaleStaging() {
         root.listFiles()?.filter { it.name.startsWith(".staging-") }?.forEach { it.deleteRecursively() }
