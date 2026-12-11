@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,6 +11,8 @@ import com.example.data.local.PantryItemEntity
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.ShoppingItemEntity
 import com.example.data.preferences.AppSettings
+import com.example.data.media.RecipeMedia
+import com.example.data.repository.LinkContentUnavailableException
 import com.example.data.repository.RecipeDisplayModel
 import com.example.data.repository.RecipeRepository
 import com.example.data.updater.ApkInstaller
@@ -47,6 +50,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 enum class RecipeFilter(val labelAr: String) {
     ALL("الكل"),
@@ -83,8 +87,11 @@ sealed interface ExtractionUiState {
     /** [progress] is 0..1 while a file is uploading, null for steps without a known size. */
     data class Extracting(val message: String, val progress: Float? = null) : ExtractionUiState
     data class Success(val recipeId: Long, val titleAr: String) : ExtractionUiState
-    data class Error(val message: String) : ExtractionUiState
+    data class Error(val message: String, val linkFallback: LinkFallback? = null) : ExtractionUiState
 }
+
+/** A blocked Instagram/TikTok link, offered other ways in instead of a dead end. */
+data class LinkFallback(val platform: String, val url: String, val input: String)
 
 sealed interface BulkImportUiState {
     data object Idle : BulkImportUiState
@@ -369,6 +376,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeRecipePhoto(recipeId: Long) {
         viewModelScope.launch { repository.removeRecipePhoto(recipeId) }
+    }
+
+    // ---- Cooking reference (saved video and stills) ----
+
+    private val _mediaVersion = MutableStateFlow(0)
+    /** Bumped whenever a recipe's saved media changes, so open screens reload it. */
+    val mediaVersion: StateFlow<Int> = _mediaVersion.asStateFlow()
+
+    private val _mediaBusy = MutableStateFlow(false)
+    val mediaBusy: StateFlow<Boolean> = _mediaBusy.asStateFlow()
+
+    suspend fun loadRecipeMedia(recipeId: Long): RecipeMedia = repository.loadRecipeMedia(recipeId)
+
+    suspend fun videoFrameAt(recipeId: Long, timeMs: Long): Bitmap? = repository.videoFrameAt(recipeId, timeMs)
+
+    fun attachRecipeMedia(recipeId: Long, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _mediaBusy.value = true
+            try {
+                val media = repository.attachRecipeMedia(recipeId, uris)
+                _mediaVersion.value++
+                _snackbarEvents.tryEmit(
+                    when {
+                        media == null -> "تعذر قراءة الملف المختار."
+                        media.video != null -> "حُفظ المقطع مع الوصفة للرجوع إليه أثناء الطبخ"
+                        else -> "حُفظت الصور مع الوصفة"
+                    }
+                )
+            } finally {
+                _mediaBusy.value = false
+            }
+        }
+    }
+
+    fun setRecipePhotoFromFile(recipeId: Long, file: File) {
+        viewModelScope.launch {
+            val ok = repository.setRecipePhotoFromFile(recipeId, file)
+            _snackbarEvents.tryEmit(if (ok) "تم تحديث صورة الطبق" else "تعذر استخدام هذه اللقطة.")
+        }
+    }
+
+    fun setRecipePhotoFromVideo(recipeId: Long, timeMs: Long) {
+        viewModelScope.launch {
+            val ok = repository.setRecipePhotoFromVideo(recipeId, timeMs)
+            _snackbarEvents.tryEmit(if (ok) "تم تحديث صورة الطبق" else "تعذر استخدام هذه اللقطة.")
+        }
+    }
+
+    fun deleteRecipeVideo(recipeId: Long) {
+        viewModelScope.launch {
+            repository.deleteRecipeVideo(recipeId)
+            _mediaVersion.value++
+            _snackbarEvents.tryEmit("حُذف المقطع، وبقيت اللقطات")
+        }
+    }
+
+    fun deleteRecipeImage(recipeId: Long, file: File) {
+        viewModelScope.launch {
+            repository.deleteRecipeImage(recipeId, file)
+            _mediaVersion.value++
+        }
     }
 
     // ---- "وش أقدر أطبخ؟" ----
@@ -701,6 +770,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarEvents.tryEmit("تم حفظ الوصفة وترتيبها حسب السهولة")
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: LinkContentUnavailableException) {
+                _extractionState.value = ExtractionUiState.Error(
+                    e.message.orEmpty(),
+                    LinkFallback(e.platform, e.url, inputTextOrUrl)
+                )
             } catch (e: Exception) {
                 _extractionState.value = ExtractionUiState.Error(
                     e.localizedMessage ?: "حدث خطأ أثناء استخراج الوصفة."
@@ -874,6 +948,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.updateIngredientQuantity(ing, newQty, newUnit)
             _snackbarEvents.tryEmit("تم تحديث مقدار (${ing.nameAr})")
+        }
+    }
+
+    fun updateIngredient(ing: RecipeIngredientEntity, name: String, qty: Double, unit: String) {
+        viewModelScope.launch {
+            repository.updateIngredient(ing, name, qty, unit)
+            _snackbarEvents.tryEmit("تم حفظ (${name.ifBlank { ing.nameAr }})")
+        }
+    }
+
+    fun deleteIngredient(ing: RecipeIngredientEntity) {
+        viewModelScope.launch {
+            repository.deleteIngredient(ing)
+            _snackbarEvents.tryEmit("حُذف (${ing.nameAr}) من الوصفة")
+        }
+    }
+
+    fun addIngredient(recipeId: Long, name: String, qty: Double, unit: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            repository.addIngredient(recipeId, name, qty, unit)
+            _snackbarEvents.tryEmit("أضيف (${name.trim()}) إلى المكونات")
         }
     }
 

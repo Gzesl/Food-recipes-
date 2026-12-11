@@ -47,6 +47,9 @@ interface RecipeDao {
         return id
     }
 
+    @Query("DELETE FROM recipe_ingredients WHERE id = :ingredientId")
+    suspend fun deleteIngredientById(ingredientId: Long)
+
     @Update
     suspend fun updateRecipe(recipe: RecipeEntity)
 

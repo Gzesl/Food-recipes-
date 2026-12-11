@@ -3,9 +3,7 @@ package com.example.data.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,18 +27,38 @@ class RecipeImageStore(
 ) {
     private val dir: File get() = File(context.filesDir, "recipe_images").apply { mkdirs() }
 
-    /** A picked/shared image, or a frame from a picked video. Returns the saved file's URI. */
+    /**
+     * A picked/shared image, or for a video the frame that best shows the food (not the
+     * opening talking-head shot). Returns the saved file's URI.
+     */
     suspend fun saveFromLocal(uri: Uri): String? = withContext(Dispatchers.IO) {
         try {
             val mime = context.contentResolver.getType(uri).orEmpty()
-            val bitmap = if (mime.startsWith("video/") || looksLikeVideo(uri)) {
-                frameFromVideo(uri)
+            if (mime.startsWith("video/") || looksLikeVideo(uri)) {
+                bestVideoFrame(uri)
             } else {
-                decodeImage(uri)
+                decodeImage(uri)?.let { save(it) }
             }
-            bitmap?.let { save(it) }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Saves one of the recipe's reference stills (or any local JPEG) as the dish photo. */
+    suspend fun saveFromFile(file: File): String? = withContext(Dispatchers.IO) {
+        try {
+            decodeBytes(file.readBytes())?.let { save(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Saves a frame the user picked by hand. The bitmap is left for the caller to recycle. */
+    suspend fun saveBitmap(bitmap: Bitmap): String? = withContext(Dispatchers.IO) {
+        try {
+            save(bitmap.copy(Bitmap.Config.ARGB_8888, false))
         } catch (_: Exception) {
             null
         }
@@ -120,27 +138,19 @@ class RecipeImageStore(
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     }
 
-    /** A frame about a third into the clip, which usually shows the food better than the first. */
-    private fun frameFromVideo(uri: Uri): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            val timeUs = durationMs * 1000L / 3
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, MAX_SIDE, MAX_SIDE)
-            } else {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            } ?: retriever.frameAtTime
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
+    /** Rates frames spread over the clip and keeps the one that best shows the food. */
+    private suspend fun bestVideoFrame(uri: Uri): String? {
+        var best: Bitmap? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        VideoFrames.forEachFrame(context, uri = uri, count = 8, maxSide = MAX_SIDE) { _, _, position, bitmap ->
+            val s = VideoFrames.score(bitmap, position)
+            if (s > bestScore) {
+                bestScore = s
+                best?.recycle()
+                best = bitmap.copy(Bitmap.Config.ARGB_8888, false)
             }
         }
+        return best?.let { save(it) }
     }
 
     private fun looksLikeVideo(uri: Uri): Boolean {

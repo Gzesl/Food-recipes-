@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import com.example.domain.SocialLinks
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -21,6 +22,16 @@ data class FetchedLinkContext(
     /** Cover image of the video/post, used as the dish photo. */
     val thumbnailUrl: String = ""
 ) {
+    /**
+     * Whether the page gave any real text about the post (a caption, description or
+     * subtitles), rather than only the site's name, which is what Instagram and TikTok return
+     * when they block the request.
+     */
+    val hasUsefulText: Boolean
+        get() = listOf(title, description, captionsText).any { it.isNotBlank() && !SocialLinks.isGenericText(it) }
+
+    val isSocialVideo: Boolean get() = platform == "Instagram" || platform == "TikTok"
+
     fun toPromptSummary(): String = buildString {
         if (url.isNotBlank()) appendLine("الرابط: $url")
         appendLine("المنصة: $platform")
@@ -50,13 +61,13 @@ class LinkMetadataFetcher(
         }
     }
 
-    fun extractFirstUrl(text: String): String? {
-        val regex = Regex("https?://[^\\s<>\"'\\)]+")
-        return regex.find(text)?.value
-    }
+    fun extractFirstUrl(text: String): String? = SocialLinks.firstUrl(text)
 
-    suspend fun fetchContext(url: String, includeThumbnail: Boolean = true): FetchedLinkContext =
+    suspend fun fetchContext(rawUrl: String, includeThumbnail: Boolean = true): FetchedLinkContext =
         withContext(Dispatchers.IO) {
+            // Short TikTok links only redirect; follow them so the real video can be read.
+            val resolved = if (SocialLinks.isTikTokShortLink(rawUrl)) resolveRedirect(rawUrl) ?: rawUrl else rawUrl
+            val url = SocialLinks.normalize(resolved)
             val platform = detectPlatform(url)
             var title = ""
             var description = ""
@@ -91,7 +102,7 @@ class LinkMetadataFetcher(
 
             // 2. Fetch HTML page metadata, descriptions, JSON-LD Recipe, and YouTube captionTracks
             try {
-                val html = fetchHtml(url)
+                val html = fetchHtml(url, crawler = platform == "Instagram")
                 if (html.isNotBlank()) {
                     val ogTitle = extractMetaContent(html, "og:title")
                         .ifBlank { extractMetaContent(html, "twitter:title") }
@@ -100,8 +111,11 @@ class LinkMetadataFetcher(
 
                     val ogDesc = extractMetaContent(html, "og:description")
                         .ifBlank { extractMetaContent(html, "description") }
-                    if (ogDesc.isNotBlank()) {
-                        description = if (description.isBlank()) ogDesc else "$description\n$ogDesc"
+                    if (ogDesc.isNotBlank() && !SocialLinks.isGenericText(ogDesc)) {
+                        val text = if (platform == "Instagram") SocialLinks.instagramCaptionFromPreview(ogDesc) else ogDesc
+                        if (text !in description) {
+                            description = if (description.isBlank()) text else "$description\n$text"
+                        }
                     }
 
                     if (thumbnailUrl.isBlank()) {
@@ -119,6 +133,13 @@ class LinkMetadataFetcher(
                         }
                     }
 
+                    if (platform == "TikTok") {
+                        val desc = extractTikTokDescription(html)
+                        if (desc.isNotBlank() && desc !in description) {
+                            description = if (description.isBlank()) desc else "$description\n$desc"
+                        }
+                    }
+
                     val jsonLdRecipe = extractJsonLdRecipe(html)
                     if (jsonLdRecipe.isNotBlank()) {
                         description = if (description.isBlank()) jsonLdRecipe else "$description\n$jsonLdRecipe"
@@ -127,7 +148,22 @@ class LinkMetadataFetcher(
             } catch (_: Exception) {
             }
 
-            // 3. Optionally fetch thumbnail image so Gemini can read on-cover text
+            // 3. Instagram hides captions from the normal page, but its embed page shows them.
+            if (platform == "Instagram") {
+                try {
+                    SocialLinks.instagramEmbedUrl(url)?.let { embedUrl ->
+                        val embed = fetchHtml(embedUrl, crawler = false)
+                        val caption = extractInstagramEmbedCaption(embed)
+                        if (caption.isNotBlank() && caption !in description) {
+                            description = if (description.isBlank()) caption else "$caption\n$description"
+                        }
+                        if (thumbnailUrl.isBlank()) thumbnailUrl = extractInstagramEmbedImage(embed)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // 4. Optionally fetch thumbnail image so Gemini can read on-cover text
             val thumbAttachment = if (includeThumbnail && thumbnailUrl.startsWith("http")) {
                 fetchThumbnailAsAttachment(thumbnailUrl)
             } else null
@@ -155,13 +191,22 @@ class LinkMetadataFetcher(
         }
     }
 
-    private fun fetchHtml(url: String): String {
+    /** Follows a short link's redirects and returns where it ends up. */
+    private fun resolveRedirect(url: String): String? = try {
+        val req = Request.Builder().url(url).header("User-Agent", MOBILE_UA).build()
+        client.newCall(req).execute().use { resp -> resp.request.url.toString() }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * [crawler] asks as a link-preview bot, which Instagram answers with the post's title,
+     * caption and cover image instead of a sign-in page.
+     */
+    private fun fetchHtml(url: String, crawler: Boolean = false): String {
         val req = Request.Builder()
             .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            )
+            .header("User-Agent", if (crawler) CRAWLER_UA else MOBILE_UA)
             .header("Accept-Language", "ar,en;q=0.9,ja;q=0.8,ko;q=0.8")
             .build()
         client.newCall(req).execute().use { resp ->
@@ -247,6 +292,33 @@ class LinkMetadataFetcher(
         }
     }
 
+    /** The caption block of Instagram's embed page, as plain text. */
+    private fun extractInstagramEmbedCaption(html: String): String {
+        if (html.isBlank()) return ""
+        val block = Regex(
+            """class=["']Caption["'][^>]*>(.*?)(?:<div[^>]+CaptionComments|</div>)""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(html)?.groupValues?.get(1) ?: return ""
+        val withoutUser = block.replace(
+            Regex("<a[^>]+CaptionUsername[^>]*>.*?</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            ""
+        )
+        val text = unescapeHtml(withoutUser).trim()
+        return text.take(4000)
+    }
+
+    private fun extractInstagramEmbedImage(html: String): String {
+        val m = Regex("""<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html) ?: return ""
+        return unescapeHtml(m.groupValues[1]).takeIf { it.startsWith("https://") }.orEmpty()
+    }
+
+    /** The video caption from TikTok's page data. */
+    private fun extractTikTokDescription(html: String): String {
+        val m = Regex(""""desc"\s*:\s*"((?:\\.|[^"\\]){6,})"""").find(html) ?: return ""
+        return unescapeJsonString(m.groupValues[1]).trim().take(3000)
+    }
+
     private fun extractJsonLdRecipe(html: String): String {
         val scripts = Regex(
             """<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
@@ -271,5 +343,11 @@ class LinkMetadataFetcher(
 
     private fun unescapeHtml(raw: String): String {
         return Html.fromHtml(raw, Html.FROM_HTML_MODE_LEGACY).toString()
+    }
+
+    private companion object {
+        const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        const val CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
     }
 }

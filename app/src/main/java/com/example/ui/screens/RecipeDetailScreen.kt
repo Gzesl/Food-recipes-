@@ -6,6 +6,27 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.HideImage
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.text.input.KeyboardType
+import android.graphics.Bitmap
+import com.example.data.media.RecipeMedia
+import com.example.domain.QuantityParser
+import com.example.ui.components.CookingReferenceSection
+import com.example.ui.components.FramePickerDialog
+import com.example.ui.components.SavedVideoDialog
+import com.example.ui.components.StillsViewerDialog
+import com.example.ui.components.stills
+import java.io.File
 import androidx.compose.ui.draw.clip
 import com.example.ui.components.DishImage
 import androidx.activity.compose.BackHandler
@@ -35,9 +56,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AddShoppingCart
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.OpenInNew
@@ -82,7 +101,6 @@ import com.example.ui.components.DifficultyBadge
 import com.example.ui.components.EstimatedWarningPill
 import com.example.ui.components.PlatformPill
 import com.example.ui.theme.DangerRed
-import com.example.ui.theme.DangerRedBg
 import com.example.ui.theme.HalalBadgeBg
 import com.example.ui.theme.HalalBadgeGreen
 import com.example.ui.theme.WarningAmber
@@ -96,15 +114,38 @@ fun RecipeDetailScreen(
     onBack: () -> Unit,
     onAddMissingToShopping: (RecipeDisplayModel) -> Unit,
     onAddSingleIngredientToShopping: (RecipeIngredientEntity, Double, String) -> Unit,
-    onUpdateIngredient: (RecipeIngredientEntity, Double, String) -> Unit,
+    onUpdateIngredient: (RecipeIngredientEntity, String, Double, String) -> Unit,
     onMarkAsCooked: (Long) -> Unit,
     onDeleteRecipe: (Long) -> Unit,
     isSavedToMine: Boolean = false,
     onSaveSuggestion: (Long) -> Unit = {},
     onPickPhoto: (Long, Uri) -> Unit = { _, _ -> },
-    onRemovePhoto: (Long) -> Unit = {}
+    onRemovePhoto: (Long) -> Unit = {},
+    onDeleteIngredient: (RecipeIngredientEntity) -> Unit = {},
+    onAddIngredient: (Long, String, Double, String) -> Unit = { _, _, _, _ -> },
+    media: RecipeMedia = RecipeMedia(),
+    mediaBusy: Boolean = false,
+    onAttachMedia: (Long, List<Uri>) -> Unit = { _, _ -> },
+    onUsePhotoFromFile: (Long, File) -> Unit = { _, _ -> },
+    onUsePhotoFromVideo: (Long, Long) -> Unit = { _, _ -> },
+    loadVideoFrame: suspend (Long, Long) -> Bitmap? = { _, _ -> null },
+    onDeleteVideo: (Long) -> Unit = {},
+    onDeleteImage: (Long, File) -> Unit = { _, _ -> }
 ) {
     BackHandler { onBack() }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+    ) { uris ->
+        val id = detail?.data?.recipe?.id
+        if (uris.isNotEmpty() && id != null) onAttachMedia(id, uris)
+    }
+    var photoMenuOpen by remember { mutableStateOf(false) }
+    var showFramePicker by remember { mutableStateOf(false) }
+    var viewerIndex by remember { mutableStateOf<Int?>(null) }
+    var showVideo by remember { mutableStateOf(false) }
+    var addingIngredient by remember { mutableStateOf(false) }
+    var confirmDeleteVideo by remember { mutableStateOf(false) }
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -184,7 +225,10 @@ fun RecipeDetailScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text("إضافة النواقص")
+                                    Text(
+                                        "إضافة النواقص (${detail.pantryMatch.missingCount + detail.pantryMatch.partialCount})",
+                                        maxLines = 1
+                                    )
                                 }
                             }
                             Button(
@@ -200,7 +244,7 @@ fun RecipeDetailScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("تم الطبخ (خصم المخزون)")
+                                Text("تم الطبخ", maxLines = 1)
                             }
                         }
                     }
@@ -250,22 +294,13 @@ fun RecipeDetailScreen(
                             showTitleOnPlaceholder = true,
                             modifier = Modifier.fillMaxSize()
                         )
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        Box(modifier = Modifier.align(Alignment.BottomStart).padding(8.dp)) {
                             Surface(
                                 shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
                             ) {
                                 TextButton(
-                                    onClick = {
-                                        photoPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    },
+                                    onClick = { photoMenuOpen = true },
                                     modifier = Modifier.testTag("change_photo_button")
                                 ) {
                                     Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -273,14 +308,36 @@ fun RecipeDetailScreen(
                                     Text(if (!hasPhoto) "إضافة صورة" else "تغيير الصورة")
                                 }
                             }
-                            if (hasPhoto) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
-                                ) {
-                                    TextButton(onClick = { onRemovePhoto(recipe.id) }) {
-                                        Text("إزالة")
+                            DropdownMenu(expanded = photoMenuOpen, onDismissRequest = { photoMenuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("صورة من الجهاز") },
+                                    leadingIcon = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
+                                    onClick = {
+                                        photoMenuOpen = false
+                                        photoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
                                     }
+                                )
+                                if (media.video != null || media.hasStills) {
+                                    DropdownMenuItem(
+                                        text = { Text("لقطة من المقطع") },
+                                        leadingIcon = { Icon(Icons.Default.Movie, contentDescription = null) },
+                                        onClick = {
+                                            photoMenuOpen = false
+                                            showFramePicker = true
+                                        }
+                                    )
+                                }
+                                if (hasPhoto) {
+                                    DropdownMenuItem(
+                                        text = { Text("إزالة الصورة") },
+                                        leadingIcon = { Icon(Icons.Default.HideImage, contentDescription = null) },
+                                        onClick = {
+                                            photoMenuOpen = false
+                                            onRemovePhoto(recipe.id)
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -413,6 +470,22 @@ fun RecipeDetailScreen(
                     }
                 }
 
+                // Cooking reference: the saved video and stills, usable offline
+                item {
+                    CookingReferenceSection(
+                        media = media,
+                        busy = mediaBusy,
+                        onPlayVideo = { showVideo = true },
+                        onOpenStill = { viewerIndex = it },
+                        onAttach = {
+                            mediaPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        },
+                        onDeleteVideo = { confirmDeleteVideo = true }
+                    )
+                }
+
                 // Halal Substitution Report Card
                 if (recipe.hasHalalSubstitutions || substitutions.isNotEmpty()) {
                     item {
@@ -542,22 +615,39 @@ fun RecipeDetailScreen(
                     }
                 }
 
-                // Ingredients Section with Smart Pantry Comparison
+                // Ingredients with pantry matching
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "المكونات الحلال ومطابقة المخزون",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                    val match = detail.pantryMatch
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "المكونات الحلال ومطابقة المخزون",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "${match.availableCount} من ${match.totalCount} متوفر",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (match.missingCount == 0 && match.partialCount == 0) HalalBadgeGreen
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = {
+                                if (match.totalCount == 0) 0f else match.availableCount.toFloat() / match.totalCount
+                            },
+                            color = HalalBadgeGreen,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50))
                         )
                         Text(
-                            text = "${detail.pantryMatch.availableCount}/${detail.pantryMatch.totalCount} متوفر",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            text = "اضغط على أي مكون لتعديل اسمه أو مقداره",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -574,6 +664,17 @@ fun RecipeDetailScreen(
                             )
                         }
                     )
+                }
+
+                item {
+                    TextButton(
+                        onClick = { addingIngredient = true },
+                        modifier = Modifier.testTag("add_ingredient_button")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("إضافة مكون")
+                    }
                 }
 
                 // Steps Section
@@ -626,13 +727,89 @@ fun RecipeDetailScreen(
 
     editingIngredient?.let { ing ->
         EditIngredientDialog(
-            ingredient = ing,
+            title = "تعديل المكون",
+            initialName = ing.nameAr,
+            initialQuantity = IngredientNormalizer.formatQuantity(ing.quantity),
+            initialUnit = ing.unit,
             onDismiss = { editingIngredient = null },
-            onSave = { qty, unit ->
-                onUpdateIngredient(ing, qty, unit)
+            onSave = { name, qty, unit ->
+                onUpdateIngredient(ing, name, qty ?: ing.quantity, unit)
+                editingIngredient = null
+            },
+            onDelete = {
+                onDeleteIngredient(ing)
                 editingIngredient = null
             }
         )
+    }
+
+    if (addingIngredient && detail != null) {
+        EditIngredientDialog(
+            title = "إضافة مكون",
+            initialName = "",
+            initialQuantity = "1",
+            initialUnit = "حبة",
+            onDismiss = { addingIngredient = false },
+            onSave = { name, qty, unit ->
+                onAddIngredient(detail.data.recipe.id, name, qty ?: 1.0, unit)
+                addingIngredient = false
+            },
+            onDelete = null
+        )
+    }
+
+    val recipeId = detail?.data?.recipe?.id
+    if (recipeId != null) {
+        if (showFramePicker) {
+            FramePickerDialog(
+                media = media,
+                loadFrame = { ms -> loadVideoFrame(recipeId, ms) },
+                onPickStill = { file ->
+                    showFramePicker = false
+                    onUsePhotoFromFile(recipeId, file)
+                },
+                onPickMoment = { ms ->
+                    showFramePicker = false
+                    onUsePhotoFromVideo(recipeId, ms)
+                },
+                onDismiss = { showFramePicker = false }
+            )
+        }
+        viewerIndex?.let { index ->
+            StillsViewerDialog(
+                stills = media.stills(),
+                startIndex = index,
+                onDismiss = { viewerIndex = null },
+                onUseAsPhoto = { still ->
+                    viewerIndex = null
+                    onUsePhotoFromFile(recipeId, still.file)
+                },
+                onDelete = { still ->
+                    viewerIndex = null
+                    onDeleteImage(recipeId, still.file)
+                }
+            )
+        }
+        val video = media.video
+        if (showVideo && video != null) {
+            SavedVideoDialog(file = video, onDismiss = { showVideo = false })
+        }
+        if (confirmDeleteVideo) {
+            AlertDialog(
+                onDismissRequest = { confirmDeleteVideo = false },
+                title = { Text("حذف المقطع المحفوظ؟") },
+                text = { Text("ستبقى اللقطات والوصفة كما هي، ويُحذف ملف الفيديو فقط لتوفير المساحة.") },
+                confirmButton = {
+                    Button(onClick = {
+                        confirmDeleteVideo = false
+                        onDeleteVideo(recipeId)
+                    }) { Text("حذف المقطع") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDeleteVideo = false }) { Text("إلغاء") }
+                }
+            )
+        }
     }
 
     if (showDeleteConfirm && detail != null) {
@@ -667,80 +844,57 @@ private fun IngredientMatchRow(
     onAddToShopping: () -> Unit
 ) {
     val ing = match.ingredient
-    val (statusText, statusColor, bgColor) = when (match.level) {
-        StockMatchLevel.AVAILABLE -> Triple("متوفر بالمخزون", HalalBadgeGreen, HalalBadgeBg)
-        StockMatchLevel.PARTIAL -> Triple(
-            "متوفر جزئياً • ينقص ${IngredientNormalizer.formatQuantity(match.missingQuantityInIngredientUnit)} ${ing.unit}",
-            WarningAmber,
-            WarningAmberBg
-        )
-        StockMatchLevel.MISSING -> Triple("غير متوفر بالمخزون", DangerRed, DangerRedBg)
+    val (statusText, statusColor) = when (match.level) {
+        StockMatchLevel.AVAILABLE -> "متوفر" to HalalBadgeGreen
+        StockMatchLevel.PARTIAL ->
+            "ينقص ${IngredientNormalizer.formatQuantity(match.missingQuantityInIngredientUnit)} ${ing.unit}" to WarningAmber
+        StockMatchLevel.MISSING -> "غير متوفر" to DangerRed
     }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onEdit)
+            .testTag("ingredient_row")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+            // A small status dot reads faster than a coloured block and keeps dark screens calm.
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(statusColor)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = ing.nameAr,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = ing.nameAr,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor
                     )
                     if (ing.isEstimated) {
-                        Surface(color = WarningAmberBg, shape = RoundedCornerShape(50)) {
-                            Text(
-                                text = "تقديري",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = WarningAmber,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = "${IngredientNormalizer.formatQuantity(ing.quantity)} ${ing.unit}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Surface(color = bgColor, shape = RoundedCornerShape(8.dp)) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (match.level == StockMatchLevel.AVAILABLE) {
-                            Icon(
-                                Icons.Default.CheckCircle,
-                                contentDescription = null,
-                                tint = statusColor,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
                         Text(
-                            text = statusText,
+                            text = "• مقدار تقديري",
                             style = MaterialTheme.typography.labelSmall,
-                            color = statusColor
+                            color = WarningAmber
                         )
                     }
                 }
-
                 if (ing.halalNote.isNotBlank()) {
                     Text(
                         text = "بديل حلال: ${ing.halalNote}",
@@ -749,59 +903,101 @@ private fun IngredientMatchRow(
                     )
                 }
             }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onEdit) {
-                    Icon(Icons.Default.Edit, contentDescription = "تعديل المقدار")
+            Text(
+                text = "${IngredientNormalizer.formatQuantity(ing.quantity)} ${ing.unit}",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (match.level != StockMatchLevel.AVAILABLE) {
+                IconButton(onClick = onAddToShopping) {
+                    Icon(
+                        Icons.Default.AddShoppingCart,
+                        contentDescription = "إضافة ${ing.nameAr} لقائمة المقاضي",
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
                 }
-                if (match.level != StockMatchLevel.AVAILABLE) {
-                    IconButton(onClick = onAddToShopping) {
-                        Icon(
-                            Icons.Default.AddShoppingCart,
-                            contentDescription = "إضافة لقائمة المقاضي",
-                            tint = MaterialTheme.colorScheme.secondary
-                        )
-                    }
-                }
+            } else {
+                Spacer(Modifier.width(8.dp))
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EditIngredientDialog(
-    ingredient: RecipeIngredientEntity,
+    title: String,
+    initialName: String,
+    initialQuantity: String,
+    initialUnit: String,
     onDismiss: () -> Unit,
-    onSave: (Double, String) -> Unit
+    onSave: (name: String, quantity: Double?, unit: String) -> Unit,
+    onDelete: (() -> Unit)?
 ) {
-    var qtyText by remember { mutableStateOf(IngredientNormalizer.formatQuantity(ingredient.quantity)) }
-    var unitText by remember { mutableStateOf(ingredient.unit) }
+    var nameText by remember { mutableStateOf(initialName) }
+    var qtyText by remember { mutableStateOf(initialQuantity) }
+    var unitText by remember { mutableStateOf(initialUnit) }
+    val parsed = QuantityParser.parse(qtyText)
+    val qtyError = qtyText.isNotBlank() && parsed == null
+    val canSave = nameText.isNotBlank() && !qtyError
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("تعديل مقدار (${ingredient.nameAr})") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("اسم المكون") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("ingredient_name_field")
+                )
                 OutlinedTextField(
                     value = qtyText,
                     onValueChange = { qtyText = it },
                     label = { Text("الكمية") },
-                    singleLine = true
+                    supportingText = {
+                        Text(if (qtyError) "اكتب رقماً مثل 2 أو ١٫٥ أو 1/2" else "تقبل الأرقام العربية والكسور")
+                    },
+                    isError = qtyError,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("ingredient_quantity_field")
                 )
                 OutlinedTextField(
                     value = unitText,
                     onValueChange = { unitText = it },
-                    label = { Text("الوحدة (جم، كوب، حبة...)") },
-                    singleLine = true
+                    label = { Text("الوحدة") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    QuantityParser.COMMON_UNITS.forEach { unit ->
+                        FilterChip(
+                            selected = unitText.trim() == unit,
+                            onClick = { unitText = unit },
+                            label = { Text(unit, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = DangerRed, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("حذف المكون من الوصفة", color = DangerRed)
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = {
-                    val qty = qtyText.toDoubleOrNull() ?: ingredient.quantity
-                    onSave(qty, unitText)
-                }
+                onClick = { onSave(nameText.trim(), parsed, unitText.trim()) },
+                enabled = canSave
             ) {
                 Text("حفظ")
             }

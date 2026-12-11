@@ -57,6 +57,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.produceState
+import com.example.data.media.RecipeMedia
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -243,6 +245,9 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
             viewModel.setPendingShare(null)
             viewModel.resetExtractionState()
             navController.navigate(Routes.recipeDetail(state.recipeId))
+        } else if (state is ExtractionUiState.Error && state.linkFallback != null && !showAddSheet) {
+            // A blocked Instagram/TikTok link: reopen the sheet with the other ways in.
+            showAddSheet = true
         } else if (state is ExtractionUiState.Error && !showAddSheet) {
             // Failed while the sheet was closed: report it here instead.
             viewModel.resetExtractionState()
@@ -532,6 +537,11 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                     }
                     val detail by viewModel.observeRecipeDetail(recipeId)
                         .collectAsStateWithLifecycle(initialValue = null)
+                    val mediaVersion by viewModel.mediaVersion.collectAsStateWithLifecycle()
+                    val mediaBusy by viewModel.mediaBusy.collectAsStateWithLifecycle()
+                    val media by produceState(RecipeMedia(), recipeId, mediaVersion) {
+                        value = viewModel.loadRecipeMedia(recipeId)
+                    }
 
                     RecipeDetailScreen(
                         detail = detail,
@@ -540,7 +550,17 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                             viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr)
                         },
                         onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
-                        onUpdateIngredient = viewModel::updateIngredientQuantity,
+                        onUpdateIngredient = viewModel::updateIngredient,
+                        onDeleteIngredient = viewModel::deleteIngredient,
+                        onAddIngredient = viewModel::addIngredient,
+                        media = media,
+                        mediaBusy = mediaBusy,
+                        onAttachMedia = viewModel::attachRecipeMedia,
+                        onUsePhotoFromFile = viewModel::setRecipePhotoFromFile,
+                        onUsePhotoFromVideo = viewModel::setRecipePhotoFromVideo,
+                        loadVideoFrame = viewModel::videoFrameAt,
+                        onDeleteVideo = viewModel::deleteRecipeVideo,
+                        onDeleteImage = viewModel::deleteRecipeImage,
                         onMarkAsCooked = viewModel::markRecipeAsCooked,
                         onDeleteRecipe = viewModel::deleteRecipe,
                         isSavedToMine = detail?.data?.recipe?.let { viewModel.savedCopyKey(it) in savedSuggestionKeys } == true,

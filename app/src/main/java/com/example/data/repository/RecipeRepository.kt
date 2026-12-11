@@ -16,6 +16,9 @@ import com.example.data.media.AudioTrackExtractor
 import com.example.data.media.MediaAttachment
 import com.example.data.media.MediaKind
 import com.example.data.media.RecipeImageStore
+import com.example.data.media.RecipeMedia
+import com.example.data.media.RecipeMediaStore
+import com.example.data.media.StagedMedia
 import com.example.data.media.VideoMediaProcessor
 import com.example.data.network.CartSection
 import com.example.data.network.ChefReply
@@ -45,6 +48,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import java.io.File
 import java.util.UUID
 import kotlin.math.max
 
@@ -59,6 +63,16 @@ data class CookedDeductionSummary(
     val updatedItems: List<String>
 )
 
+/**
+ * Instagram or TikTok refused to show the post, so there is nothing real to extract from.
+ * The add sheet offers other ways in (the downloaded video, screenshots or the caption text)
+ * instead of guessing a recipe from the link alone.
+ */
+class LinkContentUnavailableException(val platform: String, val url: String) : Exception(
+    "لم يسمح $platform بقراءة هذا المنشور مباشرة (قد يكون خاصاً أو يتطلب تسجيل الدخول). " +
+        "نزّل المقطع وأرفقه، أو أرفق لقطات شاشة، أو الصق نص الوصفة."
+)
+
 /** A step of recipe extraction; [fraction] is set while a file is being uploaded. */
 data class ExtractionProgress(val message: String, val fraction: Float? = null)
 
@@ -71,6 +85,7 @@ class RecipeRepository(private val context: Context) {
     private val fileUploader = GeminiFileUploader(context)
     private val audioExtractor = AudioTrackExtractor(context)
     private val imageStore = RecipeImageStore(context)
+    private val mediaStore = RecipeMediaStore(context).also { it.cleanStaleStaging() }
     private val photoFinder = DishPhotoFinder()
     val geminiExtractor = GeminiRecipeExtractor()
     val telegramParser = TelegramExportParser(context)
@@ -116,8 +131,9 @@ class RecipeRepository(private val context: Context) {
         inputTextOrUrl: String,
         mediaUris: List<Uri> = emptyList(),
         sourcePostId: String = "",
+        keepMedia: Boolean = true,
         onProgress: (ExtractionProgress) -> Unit = {}
-    ): Long {
+    ): Long = coroutineScope {
         val settings = settingsStore.getSnapshot()
         require(settings.geminiApiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
@@ -126,42 +142,117 @@ class RecipeRepository(private val context: Context) {
         if (url != null) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
         val linkCtx = if (url != null) linkFetcher.fetchContext(url) else null
 
-        val attachments = mutableListOf<MediaAttachment>()
+        // A bare Instagram/TikTok link whose page was blocked holds nothing to extract.
+        if (linkCtx != null && linkCtx.isSocialVideo && mediaUris.isEmpty() && !linkCtx.hasUsefulText &&
+            inputTextOrUrl.replace(url.orEmpty(), "").trim().length < MIN_TYPED_RECIPE_CHARS
+        ) {
+            throw LinkContentUnavailableException(linkCtx.platform, linkCtx.url)
+        }
+
+        // Keep a copy of the video and stills from it while the recipe is being read.
+        val staging = async(Dispatchers.IO) { if (keepMedia) mediaStore.stage(mediaUris) else null }
         try {
-            for (uri in mediaUris.take(4)) {
-                attachments.addAll(prepareMedia(uri, settings.geminiApiKey.trim(), attachments, onProgress))
-            }
-        } finally {
-            audioExtractor.clearCache()
-        }
-        if (attachments.isEmpty() && linkCtx?.thumbnailAttachment != null) {
-            attachments.add(linkCtx.thumbnailAttachment)
-        }
-
-        onProgress(
-            ExtractionProgress(
-                if (attachments.any { it.hasSound }) {
-                    "جاري الاستماع إلى الصوت وقراءة النصوص واستخراج الوصفة…"
-                } else {
-                    "جاري قراءة المحتوى واستخراج الوصفة…"
+            val attachments = mutableListOf<MediaAttachment>()
+            try {
+                for (uri in mediaUris.take(4)) {
+                    attachments.addAll(prepareMedia(uri, settings.geminiApiKey.trim(), attachments, onProgress))
                 }
-            )
-        )
-        val extracted = geminiExtractor.extractSingleRecipe(
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
-            rawText = inputTextOrUrl,
-            linkContext = linkCtx,
-            mediaAttachments = attachments,
-            sourcePostId = sourcePostId
-        )
+            } finally {
+                audioExtractor.clearCache()
+            }
+            if (attachments.isEmpty() && linkCtx?.thumbnailAttachment != null) {
+                attachments.add(linkCtx.thumbnailAttachment)
+            }
 
-        rememberWorkingModel(settings.geminiModel)
-        onProgress(ExtractionProgress("جاري حفظ الوصفة…"))
-        val id = saveExtractedRecipe(extracted)
-        onProgress(ExtractionProgress("جاري تجهيز صورة الطبق…"))
-        ensureDishPhoto(id, mediaUris, linkCtx?.thumbnailUrl.orEmpty())
-        return id
+            onProgress(
+                ExtractionProgress(
+                    if (attachments.any { it.hasSound }) {
+                        "جاري الاستماع إلى الصوت وقراءة النصوص واستخراج الوصفة…"
+                    } else {
+                        "جاري قراءة المحتوى واستخراج الوصفة…"
+                    }
+                )
+            )
+            val extracted = geminiExtractor.extractSingleRecipe(
+                apiKey = settings.geminiApiKey,
+                model = settings.geminiModel,
+                rawText = inputTextOrUrl,
+                linkContext = linkCtx,
+                mediaAttachments = attachments,
+                sourcePostId = sourcePostId
+            )
+
+            rememberWorkingModel(settings.geminiModel)
+            onProgress(ExtractionProgress("جاري حفظ الوصفة…"))
+            val id = saveExtractedRecipe(extracted)
+            onProgress(ExtractionProgress("جاري تجهيز صورة الطبق والمقطع…"))
+            val staged = staging.await()
+            ensureDishPhoto(id, mediaUris, linkCtx?.thumbnailUrl.orEmpty(), staged?.bestFrame)
+            staged?.let { mediaStore.commit(it, id) }
+            id
+        } catch (e: Throwable) {
+            staging.cancel()
+            discardStaging(staging)
+            throw e
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun discardStaging(staging: kotlinx.coroutines.Deferred<StagedMedia?>) {
+        if (staging.isCompleted && !staging.isCancelled) {
+            try {
+                mediaStore.discard(staging.getCompleted())
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ---- Cooking reference media (video copy and stills) ----
+
+    suspend fun loadRecipeMedia(recipeId: Long): RecipeMedia = mediaStore.load(recipeId)
+
+    /** Keeps a video or photos with an existing recipe, e.g. a reel downloaded later. */
+    suspend fun attachRecipeMedia(recipeId: Long, uris: List<Uri>): RecipeMedia? {
+        val staged = mediaStore.stage(uris) ?: return null
+        val current = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
+        if (current.isBlank()) {
+            staged.bestFrame?.let { imageStore.saveFromFile(it) }?.let { recipeDao.setThumbnail(recipeId, it) }
+        }
+        return mediaStore.commit(staged, recipeId)
+    }
+
+    /** Uses one of the recipe's stills as its dish photo. */
+    suspend fun setRecipePhotoFromFile(recipeId: Long, file: File): Boolean {
+        val saved = imageStore.saveFromFile(file) ?: return false
+        replaceThumbnail(recipeId, saved)
+        return true
+    }
+
+    /** Uses the frame of the saved video at [timeMs] as the dish photo. */
+    suspend fun setRecipePhotoFromVideo(recipeId: Long, timeMs: Long): Boolean {
+        val frame = mediaStore.frameAt(recipeId, timeMs) ?: return false
+        val saved = try {
+            imageStore.saveBitmap(frame)
+        } finally {
+            frame.recycle()
+        }
+        if (saved == null) return false
+        replaceThumbnail(recipeId, saved)
+        return true
+    }
+
+    suspend fun videoFrameAt(recipeId: Long, timeMs: Long, maxSide: Int = 640) =
+        mediaStore.frameAt(recipeId, timeMs, maxSide)
+
+    suspend fun deleteRecipeVideo(recipeId: Long) = mediaStore.deleteVideo(recipeId)
+
+    suspend fun deleteRecipeImage(recipeId: Long, file: File) = mediaStore.deleteImage(recipeId, file)
+
+    private suspend fun replaceThumbnail(recipeId: Long, saved: String) {
+        val old = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
+        recipeDao.setThumbnail(recipeId, saved)
+        synchronized(photoLookupTried) { photoLookupTried.add(recipeId) }
+        deletePhotoIfUnused(old)
     }
 
     // ---- Dish photos ----
@@ -171,14 +262,23 @@ class RecipeRepository(private val context: Context) {
      * then the video's cover image, then a real photo of the dish found online (TheMealDB or
      * Wikipedia, else a dish made with the same main ingredient). Best effort.
      */
-    suspend fun ensureDishPhoto(recipeId: Long, mediaUris: List<Uri> = emptyList(), coverUrl: String = "") {
+    suspend fun ensureDishPhoto(
+        recipeId: Long,
+        mediaUris: List<Uri> = emptyList(),
+        coverUrl: String = "",
+        bestFrame: File? = null
+    ) {
         try {
             val full = recipeDao.getRecipeById(recipeId) ?: return
             val recipe = full.recipe
             if (recipe.thumbnailUri.isNotBlank()) return
-            val photo = mediaUris.sortedBy { uri ->
-                if (context.contentResolver.getType(uri).orEmpty().startsWith("image/")) 0 else 1
-            }.firstNotNullOfOrNull { imageStore.saveFromLocal(it) }
+            val (images, others) = mediaUris.partition { uri ->
+                context.contentResolver.getType(uri).orEmpty().startsWith("image/")
+            }
+            // A still from the clip that shows the food beats the cover, which is often the cook's face.
+            val photo = images.firstNotNullOfOrNull { imageStore.saveFromLocal(it) }
+                ?: bestFrame?.let { imageStore.saveFromFile(it) }
+                ?: others.firstNotNullOfOrNull { imageStore.saveFromLocal(it) }
                 ?: coverUrl.takeIf { it.isNotBlank() }?.let { imageStore.saveFromUrl(it) }
                 ?: photoFinder.findPhotoUrl(
                     recipe.dishNameEn,
@@ -204,9 +304,7 @@ class RecipeRepository(private val context: Context) {
     /** The user picked their own photo for a recipe. */
     suspend fun setRecipePhoto(recipeId: Long, uri: Uri): Boolean {
         val saved = imageStore.saveFromLocal(uri) ?: return false
-        val old = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
-        recipeDao.setThumbnail(recipeId, saved)
-        deletePhotoIfUnused(old)
+        replaceThumbnail(recipeId, saved)
         return true
     }
 
@@ -556,7 +654,9 @@ class RecipeRepository(private val context: Context) {
                 val id = extractAndSaveSingleRecipe(
                     inputTextOrUrl = (post.rawText + " " + post.urls.joinToString(" ")).trim(),
                     mediaUris = listOfNotNull(uri),
-                    sourcePostId = post.postId
+                    sourcePostId = post.postId,
+                    // A bulk import would fill the phone with video copies.
+                    keepMedia = false
                 )
                 recordTaste(TasteEvent.IMPORTED, id)
                 finalResults[post.postId] = Result.success(id)
@@ -605,6 +705,7 @@ class RecipeRepository(private val context: Context) {
         val photo = recipeDao.getRecipeById(recipeId)?.recipe?.thumbnailUri.orEmpty()
         recipeDao.deleteRecipeById(recipeId)
         deletePhotoIfUnused(photo)
+        mediaStore.deleteAll(recipeId)
     }
 
     suspend fun updateIngredientQuantity(ingredient: RecipeIngredientEntity, newQuantity: Double, newUnit: String) {
@@ -621,6 +722,55 @@ class RecipeRepository(private val context: Context) {
         val stillEstimated = updatedList.any { it.isEstimated }
         recipeDao.updateRecipe(recipe.recipe.copy(hasEstimatedQuantities = stillEstimated))
         recipeDao.insertIngredients(updatedList)
+    }
+
+    /**
+     * Saves an edited ingredient. A renamed ingredient goes through the Halal check again, so
+     * a typed non-Halal item still gets its substitute.
+     */
+    suspend fun updateIngredient(ingredient: RecipeIngredientEntity, newName: String, newQuantity: Double, newUnit: String) {
+        val recipe = recipeDao.getRecipeById(ingredient.recipeId) ?: return
+        val renamed = newName.isNotBlank() && newName.trim() != ingredient.nameAr
+        val sanitized = if (renamed) HalalSanitizer.sanitizeIngredient(newName.trim(), "", recipe.recipe.titleAr) else null
+        val updatedList = recipe.ingredients.map {
+            if (it.id == ingredient.id) {
+                it.copy(
+                    nameAr = sanitized?.nameAr ?: it.nameAr,
+                    normalizedKey = sanitized?.normalizedKey ?: it.normalizedKey,
+                    halalNote = sanitized?.halalNote ?: it.halalNote,
+                    quantity = max(0.01, newQuantity),
+                    unit = IngredientNormalizer.normalizeUnit(newUnit),
+                    isEstimated = false
+                )
+            } else it
+        }
+        recipeDao.updateRecipe(recipe.recipe.copy(hasEstimatedQuantities = updatedList.any { it.isEstimated }))
+        recipeDao.insertIngredients(updatedList)
+    }
+
+    suspend fun deleteIngredient(ingredient: RecipeIngredientEntity) {
+        recipeDao.deleteIngredientById(ingredient.id)
+        val recipe = recipeDao.getRecipeById(ingredient.recipeId) ?: return
+        recipeDao.updateRecipe(recipe.recipe.copy(hasEstimatedQuantities = recipe.ingredients.any { it.isEstimated }))
+    }
+
+    suspend fun addIngredient(recipeId: Long, name: String, quantity: Double, unit: String) {
+        if (name.isBlank()) return
+        val recipe = recipeDao.getRecipeById(recipeId) ?: return
+        val sanitized = HalalSanitizer.sanitizeIngredient(name.trim(), "", recipe.recipe.titleAr)
+        recipeDao.insertIngredients(
+            listOf(
+                RecipeIngredientEntity(
+                    recipeId = recipeId,
+                    nameAr = sanitized.nameAr,
+                    normalizedKey = sanitized.normalizedKey,
+                    quantity = max(0.01, quantity),
+                    unit = IngredientNormalizer.normalizeUnit(unit),
+                    halalNote = sanitized.halalNote,
+                    sortOrder = (recipe.ingredients.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                )
+            )
+        )
     }
 
     suspend fun addMissingToShoppingList(
@@ -822,4 +972,9 @@ class RecipeRepository(private val context: Context) {
     suspend fun exportBackup(uri: Uri): BackupRestoreResult = backupManager.exportToUri(uri)
 
     suspend fun importBackup(uri: Uri): BackupRestoreResult = backupManager.importFromUri(uri)
+
+    private companion object {
+        /** Typed text at least this long is treated as a recipe even if the link was blocked. */
+        const val MIN_TYPED_RECIPE_CHARS = 40
+    }
 }

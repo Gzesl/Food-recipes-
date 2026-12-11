@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
@@ -42,6 +44,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ui.ExtractionUiState
+import com.example.ui.LinkFallback
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedBg
 import com.example.ui.theme.HalalBadgeBg
@@ -200,6 +205,12 @@ fun AddRecipeBottomSheet(
     }
 
     val isLoading = extractionState is ExtractionUiState.Extracting
+    val fallback = (extractionState as? ExtractionUiState.Error)?.linkFallback
+    // Keep the link when the sheet reopens after a blocked post, so the retry still records it.
+    LaunchedEffect(fallback) {
+        if (fallback != null && inputText.isBlank()) inputText = fallback.input
+    }
+    val context = LocalContext.current
 
     ModalBottomSheet(
         // The sheet can always be closed; a running extraction keeps going in the background.
@@ -365,7 +376,30 @@ fun AddRecipeBottomSheet(
                         hint = "يمكنك إغلاق هذه النافذة، وسيستمر التحليل في الخلفية."
                     )
                 }
-                is ExtractionUiState.Error -> {
+                is ExtractionUiState.Error -> if (extractionState.linkFallback != null) {
+                    LinkFallbackCard(
+                        fallback = extractionState.linkFallback,
+                        message = extractionState.message,
+                        hasAttachments = selectedUris.isNotEmpty(),
+                        onPickVideo = { videoPicker.launch(arrayOf("video/*", "audio/*")) },
+                        onPickScreenshots = {
+                            imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        onPasteText = {
+                            clipboard.getText()?.text?.takeIf { it.isNotBlank() }?.let { clip ->
+                                inputText = if (inputText.isBlank()) clip else "$inputText\n$clip"
+                            }
+                        },
+                        onOpenPost = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(extractionState.linkFallback.url))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                    )
+                } else {
                     Surface(
                         color = DangerRedBg,
                         shape = RoundedCornerShape(12.dp),
@@ -395,6 +429,75 @@ fun AddRecipeBottomSheet(
                 Text(
                     text = if (isLoading) "جاري التحليل..." else "استخراج وترجمة الوصفة الحلال",
                     style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Shown when Instagram or TikTok would not show the post: quick, concrete ways to still get
+ * the recipe, without leaving the sheet.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LinkFallbackCard(
+    fallback: LinkFallback,
+    message: String,
+    hasAttachments: Boolean,
+    onPickVideo: () -> Unit,
+    onPickScreenshots: () -> Unit,
+    onPasteText: () -> Unit,
+    onOpenPost: () -> Unit
+) {
+    Surface(
+        color = WarningAmberBg,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().testTag("link_fallback_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.WarningAmber, contentDescription = null, tint = WarningAmber, modifier = Modifier.size(20.dp))
+                Text(
+                    "تعذرت قراءة المنشور من ${fallback.platform}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = WarningAmber
+                )
+            }
+            Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                "الأسرع: من ${fallback.platform} اضغط مشاركة ثم حفظ الفيديو، وأرفقه هنا. سيُحفظ المقطع مع الوصفة أيضاً.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPickVideo, modifier = Modifier.testTag("fallback_pick_video")) {
+                    Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("إرفاق الفيديو المحفوظ")
+                }
+                OutlinedButton(onClick = onPickScreenshots) {
+                    Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("لقطات شاشة")
+                }
+                OutlinedButton(onClick = onPasteText) {
+                    Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("لصق نص الوصفة")
+                }
+                TextButton(onClick = onOpenPost) {
+                    Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("فتح في ${fallback.platform}")
+                }
+            }
+            if (hasAttachments) {
+                Text(
+                    "تم الإرفاق. اضغط «استخراج» بالأسفل، وسيُحفظ الرابط مع الوصفة.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = HalalBadgeGreen
                 )
             }
         }

@@ -28,8 +28,8 @@ private val LightColorScheme = lightColorScheme(
     surfaceVariant = LinenSurfaceVariant,
     onSurfaceVariant = MutedInk,
     outlineVariant = WarmOutline,
-    error = DangerRed,
-    errorContainer = DangerRedBg
+    error = RedLight,
+    errorContainer = RedBgLight
 )
 
 private val DarkColorScheme = darkColorScheme(
@@ -47,7 +47,8 @@ private val DarkColorScheme = darkColorScheme(
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkMutedInk,
     outlineVariant = DarkOutline,
-    error = DangerRed
+    error = RedDark,
+    errorContainer = RedBgDark
 )
 
 val AppShapes = Shapes(
