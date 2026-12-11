@@ -23,12 +23,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import com.example.domain.TasteProfiler
 import com.example.domain.TasteProfile
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
@@ -55,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +78,7 @@ import com.example.data.preferences.AppSettings
 import com.example.data.updater.ReleaseInfo
 import com.example.ui.ApiTestUiState
 import com.example.ui.BulkImportUiState
+import com.example.ui.DuplicateUiState
 import com.example.ui.UpdateUiState
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedBg
@@ -107,6 +111,10 @@ fun SettingsScreen(
     tasteProfile: TasteProfile = TasteProfile(),
     onToggleAvoided: (String) -> Unit = {},
     onResetTaste: () -> Unit = {},
+    duplicateState: DuplicateUiState = DuplicateUiState.Idle,
+    onScanDuplicates: () -> Unit = {},
+    onConfirmRemoveDuplicates: () -> Unit = {},
+    onDismissDuplicates: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -138,6 +146,45 @@ fun SettingsScreen(
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    if (duplicateState is DuplicateUiState.Found) {
+        AlertDialog(
+            onDismissRequest = onDismissDuplicates,
+            icon = { Icon(Icons.Default.CleaningServices, contentDescription = null) },
+            title = { Text("وُجدت ${duplicateState.copies} وصفة مكررة") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "هي نسخ من ${duplicateState.recipes} وصفة. ستبقى أفضل نسخة من كل وصفة " +
+                            "(التي فيها صورة الطبق ومكونات وخطوات أكمل) وتُحذف البقية.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    duplicateState.examples.forEach { title ->
+                        Text(
+                            "• $title",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    if (duplicateState.recipes > duplicateState.examples.size) {
+                        Text(
+                            "و${duplicateState.recipes - duplicateState.examples.size} وصفة أخرى",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = onConfirmRemoveDuplicates,
+                    modifier = Modifier.testTag("confirm_remove_duplicates")
+                ) { Text("حذف ${duplicateState.copies}", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = onDismissDuplicates) { Text("إلغاء") } }
+        )
+    }
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
@@ -384,6 +431,31 @@ fun SettingsScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("استيراد نسخة")
                         }
+                    }
+                    Text(
+                        text = "لا تُضاف الوصفة مرتين عند الاستيراد: إن وُجدت نسخة منها تبقى النسخة الأكمل.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val busy = duplicateState is DuplicateUiState.Scanning || duplicateState is DuplicateUiState.Removing
+                    OutlinedButton(
+                        onClick = onScanDuplicates,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().testTag("remove_duplicates_button")
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when (duplicateState) {
+                                DuplicateUiState.Scanning -> "جاري البحث عن المكرر…"
+                                DuplicateUiState.Removing -> "جاري حذف المكرر…"
+                                else -> "حذف الوصفات المكررة"
+                            }
+                        )
                     }
                 }
             }

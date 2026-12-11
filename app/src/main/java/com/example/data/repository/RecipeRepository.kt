@@ -4,6 +4,12 @@ import android.content.Context
 import android.net.Uri
 import com.example.data.backup.BackupManager
 import com.example.data.backup.BackupRestoreResult
+import com.example.data.local.dedupeCandidate
+import com.example.data.local.hasRealPhoto
+import com.example.data.local.mergeDuplicateInto
+import com.example.data.local.toDedupeCandidate
+import com.example.domain.DuplicateGroup
+import com.example.domain.RecipeDeduplicator
 import com.example.data.importer.TelegramExportParser
 import com.example.data.importer.TelegramParseSummary
 import com.example.data.local.AppDatabase
@@ -616,7 +622,57 @@ class RecipeRepository(private val context: Context) {
         if (r.sourceUrl.isNotBlank()) {
             recipeDao.findBySourceUrl(r.sourceUrl)?.let { return it.id }
         }
+        // The same recipe under a slightly different title or from another post.
+        val existing = recipeDao.getAllSnapshot()
+        val match = RecipeDeduplicator.findMatch(
+            dedupeCandidate(r, extracted.ingredients),
+            existing.map { it.toDedupeCandidate() }
+        )
+        if (match != null) {
+            existing.firstOrNull { it.recipe.id == match.id }?.let {
+                recipeDao.mergeDuplicateInto(it, r, extracted.ingredients)
+            }
+            return match.id
+        }
         return recipeDao.insertRecipeWithIngredients(r, extracted.ingredients)
+    }
+
+    // ---- Duplicate recipes ----
+
+    /** Copies of the same recipe in the user's lists; each group keeps its most complete copy. */
+    suspend fun findDuplicateRecipes(): List<DuplicateGroup> =
+        RecipeDeduplicator.groups(recipeDao.getAllSnapshot().map { it.toDedupeCandidate() })
+
+    /**
+     * Deletes the extra copies, keeping the most complete one of each recipe. The kept copy
+     * takes over a photo, saved video, favorite mark and cooking count it lacked.
+     * Returns how many recipes were deleted.
+     */
+    suspend fun removeDuplicateRecipes(): Int {
+        var removed = 0
+        for (group in findDuplicateRecipes()) {
+            val keepId = group.keep.id
+            var keep = recipeDao.getRecipeById(keepId)?.recipe ?: continue
+            for (dup in group.remove) {
+                val copy = recipeDao.getRecipeById(dup.id)?.recipe ?: continue
+                keep = keep.copy(
+                    thumbnailUri = if (!hasRealPhoto(keep.thumbnailUri) && hasRealPhoto(copy.thumbnailUri)) copy.thumbnailUri else keep.thumbnailUri,
+                    isFavorite = keep.isFavorite || copy.isFavorite,
+                    cookedCount = maxOf(keep.cookedCount, copy.cookedCount),
+                    createdAt = minOf(keep.createdAt, copy.createdAt),
+                    sourceUrl = keep.sourceUrl.ifBlank { copy.sourceUrl },
+                    // Keeps a saved suggestion linked to its saved copy.
+                    sourcePostId = keep.sourcePostId.ifBlank { copy.sourcePostId },
+                    dishNameEn = keep.dishNameEn.ifBlank { copy.dishNameEn }
+                )
+                recipeDao.updateRecipe(keep)
+                mediaStore.adopt(copy.id, keepId)
+                shoppingDao.moveToRecipe(copy.id, keepId)
+                deleteRecipe(copy.id)
+                removed++
+            }
+        }
+        return removed
     }
 
     suspend fun processTelegramBatchChunk(

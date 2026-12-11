@@ -7,6 +7,10 @@ import com.example.data.local.PantryItemEntity
 import com.example.data.local.RecipeEntity
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.ShoppingItemEntity
+import com.example.data.local.dedupeCandidate
+import com.example.data.local.mergeDuplicateInto
+import com.example.data.local.toDedupeCandidate
+import com.example.domain.RecipeDeduplicator
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +21,9 @@ import org.json.JSONObject
 data class BackupRestoreResult(
     val recipesCount: Int,
     val pantryCount: Int,
-    val shoppingCount: Int
+    val shoppingCount: Int,
+    /** Copies of recipes that were left out or merged instead of being saved twice. */
+    val duplicatesSkipped: Int = 0
 )
 
 class BackupManager(
@@ -26,7 +32,12 @@ class BackupManager(
 ) {
 
     suspend fun exportToUri(uri: Uri): BackupRestoreResult = withContext(Dispatchers.IO) {
-        val recipes = db.recipeDao().getAllSnapshot()
+        val all = db.recipeDao().getAllSnapshot()
+        // A backup holds one copy of each recipe: the most complete one.
+        val extraCopies = RecipeDeduplicator.groups(all.map { it.toDedupeCandidate() })
+            .flatMap { group -> group.remove.map { it.id } }
+            .toSet()
+        val recipes = all.filter { it.recipe.id !in extraCopies }
         val pantry = db.pantryDao().getAllPantrySnapshot()
         val shopping = db.shoppingDao().getAllShoppingSnapshot()
 
@@ -111,7 +122,7 @@ class BackupManager(
             out.write(root.toString(2).toByteArray(Charsets.UTF_8))
         } ?: error("تعذر فتح ملف التصدير.")
 
-        BackupRestoreResult(recipes.size, pantry.size, shopping.size)
+        BackupRestoreResult(recipes.size, pantry.size, shopping.size, extraCopies.size)
     }
 
     suspend fun importFromUri(uri: Uri): BackupRestoreResult = withContext(Dispatchers.IO) {
@@ -122,12 +133,15 @@ class BackupManager(
         val root = JSONObject(raw)
         val recipesArr = root.optJSONArray("recipes") ?: JSONArray()
         var importedRecipes = 0
+        var duplicates = 0
+        val dao = db.recipeDao()
+        // Recipes already on the phone plus those restored so far, so a backup that holds
+        // the same recipe twice doesn't add it twice either.
+        val known = dao.getAllSnapshot().map { it.toDedupeCandidate() }.toMutableList()
         for (i in 0 until recipesArr.length()) {
             val obj = recipesArr.optJSONObject(i) ?: continue
             val sourcePostId = obj.optString("sourcePostId", "")
             val sourceUrl = obj.optString("sourceUrl", "")
-            if (sourcePostId.isNotBlank() && db.recipeDao().findBySourcePostId(sourcePostId) != null) continue
-            if (sourceUrl.isNotBlank() && db.recipeDao().findBySourceUrl(sourceUrl) != null) continue
 
             val recipe = RecipeEntity(
                 titleAr = obj.optString("titleAr", "وصفة مستعادة"),
@@ -175,7 +189,19 @@ class BackupManager(
                     )
                 )
             }
-            db.recipeDao().insertRecipeWithIngredients(recipe, ingredients)
+            val match = RecipeDeduplicator.findMatch(dedupeCandidate(recipe, ingredients), known)
+            if (match != null) {
+                dao.getRecipeById(match.id)?.let { existing ->
+                    dao.mergeDuplicateInto(existing, recipe, ingredients)
+                    dao.getRecipeById(match.id)?.let { merged ->
+                        known[known.indexOfFirst { it.id == match.id }] = merged.toDedupeCandidate()
+                    }
+                }
+                duplicates++
+                continue
+            }
+            val newId = dao.insertRecipeWithIngredients(recipe, ingredients)
+            known.add(dedupeCandidate(recipe.copy(id = newId), ingredients))
             importedRecipes++
         }
 
@@ -225,6 +251,6 @@ class BackupManager(
             importedShopping++
         }
 
-        BackupRestoreResult(importedRecipes, importedPantry, importedShopping)
+        BackupRestoreResult(importedRecipes, importedPantry, importedShopping, duplicates)
     }
 }

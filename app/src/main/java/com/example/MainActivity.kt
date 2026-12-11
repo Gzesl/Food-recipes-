@@ -187,6 +187,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val extractionState by viewModel.extractionState.collectAsStateWithLifecycle()
     val bulkImportState by viewModel.bulkImportState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val duplicateState by viewModel.duplicateState.collectAsStateWithLifecycle()
     val apiTestState by viewModel.apiTestState.collectAsStateWithLifecycle()
     val pendingShare by viewModel.pendingShare.collectAsStateWithLifecycle()
     val openUpdateRequest by viewModel.openUpdateRequests.collectAsStateWithLifecycle()
@@ -512,6 +513,10 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onClearBulkState = viewModel::clearBulkImportState,
                         onExportBackup = viewModel::exportBackup,
                         onImportBackup = viewModel::importBackup,
+                        duplicateState = duplicateState,
+                        onScanDuplicates = viewModel::scanDuplicateRecipes,
+                        onConfirmRemoveDuplicates = viewModel::confirmRemoveDuplicates,
+                        onDismissDuplicates = viewModel::dismissDuplicates,
                         onSetPeriodicUpdates = viewModel::setPeriodicUpdatesEnabled,
                         onCheckUpdatesNow = viewModel::checkForUpdatesNow,
                         onDownloadUpdate = viewModel::downloadAndInstallUpdate,

@@ -127,6 +127,14 @@ sealed interface UpdateUiState {
     data class Error(val message: String, val release: ReleaseInfo? = null) : UpdateUiState
 }
 
+sealed interface DuplicateUiState {
+    data object Idle : DuplicateUiState
+    data object Scanning : DuplicateUiState
+    /** [copies] recipes would be deleted; [recipes] is how many recipes they are copies of. */
+    data class Found(val copies: Int, val recipes: Int, val examples: List<String>) : DuplicateUiState
+    data object Removing : DuplicateUiState
+}
+
 sealed interface ApiTestUiState {
     data object Idle : ApiTestUiState
     data object Testing : ApiTestUiState
@@ -191,6 +199,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    private val _duplicateState = MutableStateFlow<DuplicateUiState>(DuplicateUiState.Idle)
+    val duplicateState: StateFlow<DuplicateUiState> = _duplicateState.asStateFlow()
 
     private val _apiTestState = MutableStateFlow<ApiTestUiState>(ApiTestUiState.Idle)
     val apiTestState: StateFlow<ApiTestUiState> = _apiTestState.asStateFlow()
@@ -1183,7 +1194,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val res = repository.exportBackup(uri)
-                _snackbarEvents.tryEmit("تم تصدير ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون")
+                val skipped = if (res.duplicatesSkipped > 0) " (دون ${res.duplicatesSkipped} نسخة مكررة)" else ""
+                _snackbarEvents.tryEmit("تم تصدير ${res.recipesCount} وصفة$skipped و ${res.pantryCount} عنصر مخزون")
             } catch (e: Exception) {
                 _snackbarEvents.tryEmit(e.localizedMessage ?: "فشل تصدير النسخة الاحتياطية")
             }
@@ -1194,10 +1206,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val res = repository.importBackup(uri)
-                _snackbarEvents.tryEmit("تمت استعادة ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون")
+                val skipped = if (res.duplicatesSkipped > 0) "، وتُخطّيت ${res.duplicatesSkipped} وصفة موجودة مسبقاً" else ""
+                _snackbarEvents.tryEmit("تمت استعادة ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون$skipped")
             } catch (e: Exception) {
                 _snackbarEvents.tryEmit(e.localizedMessage ?: "فشل استعادة النسخة الاحتياطية")
             }
         }
+    }
+
+    /** Looks for copies of the same recipe and asks before deleting them. */
+    fun scanDuplicateRecipes() {
+        if (_duplicateState.value != DuplicateUiState.Idle) return
+        _duplicateState.value = DuplicateUiState.Scanning
+        viewModelScope.launch {
+            try {
+                val groups = repository.findDuplicateRecipes()
+                if (groups.isEmpty()) {
+                    _duplicateState.value = DuplicateUiState.Idle
+                    _snackbarEvents.tryEmit("لا توجد وصفات مكررة")
+                } else {
+                    _duplicateState.value = DuplicateUiState.Found(
+                        copies = groups.sumOf { it.remove.size },
+                        recipes = groups.size,
+                        examples = groups.take(4).map { it.keep.title }
+                    )
+                }
+            } catch (e: Exception) {
+                _duplicateState.value = DuplicateUiState.Idle
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر فحص الوصفات المكررة")
+            }
+        }
+    }
+
+    fun confirmRemoveDuplicates() {
+        if (_duplicateState.value !is DuplicateUiState.Found) return
+        _duplicateState.value = DuplicateUiState.Removing
+        viewModelScope.launch {
+            try {
+                val removed = repository.removeDuplicateRecipes()
+                _snackbarEvents.tryEmit("تم حذف $removed وصفة مكررة مع الاحتفاظ بأفضل نسخة من كل وصفة")
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر حذف الوصفات المكررة")
+            } finally {
+                _duplicateState.value = DuplicateUiState.Idle
+            }
+        }
+    }
+
+    fun dismissDuplicates() {
+        if (_duplicateState.value is DuplicateUiState.Found) _duplicateState.value = DuplicateUiState.Idle
     }
 }

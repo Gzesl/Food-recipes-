@@ -148,6 +148,18 @@ class RecipeMediaStore(private val context: Context) {
         recipeDir(recipeId).deleteRecursively()
     }
 
+    /**
+     * Hands the media of a recipe about to be deleted to the copy that stays, when that copy
+     * has none of its own. Otherwise the media is dropped with the deleted copy.
+     */
+    suspend fun adopt(fromRecipeId: Long, toRecipeId: Long) = withContext(Dispatchers.IO) {
+        val from = recipeDir(fromRecipeId)
+        if (!from.exists() || !loadNow(toRecipeId).isEmpty) return@withContext
+        val to = recipeDir(toRecipeId)
+        to.deleteRecursively()
+        move(from, to)
+    }
+
     /** Removes media of recipes that no longer exist (deleted, or replaced by a backup restore). */
     suspend fun pruneExcept(recipeIds: Set<Long>) = withContext(Dispatchers.IO) {
         root.listFiles()?.forEach { dir ->

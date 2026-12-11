@@ -50,6 +50,17 @@ interface RecipeDao {
     @Query("DELETE FROM recipe_ingredients WHERE id = :ingredientId")
     suspend fun deleteIngredientById(ingredientId: Long)
 
+    @Query("DELETE FROM recipe_ingredients WHERE recipeId = :recipeId")
+    suspend fun deleteIngredientsForRecipe(recipeId: Long)
+
+    /** Swaps in fuller content for a recipe while keeping its id (and so its photo and media). */
+    @Transaction
+    suspend fun replaceRecipeContent(recipe: RecipeEntity, ingredients: List<RecipeIngredientEntity>) {
+        updateRecipe(recipe)
+        deleteIngredientsForRecipe(recipe.id)
+        insertIngredients(ingredients.mapIndexed { idx, ing -> ing.copy(id = 0, recipeId = recipe.id, sortOrder = idx) })
+    }
+
     @Update
     suspend fun updateRecipe(recipe: RecipeEntity)
 
@@ -137,6 +148,9 @@ interface ShoppingDao {
 
     @Query("DELETE FROM shopping_items WHERE isPurchased = 1")
     suspend fun clearPurchased()
+
+    @Query("UPDATE shopping_items SET recipeId = :toRecipeId WHERE recipeId = :fromRecipeId")
+    suspend fun moveToRecipe(fromRecipeId: Long, toRecipeId: Long)
 
     @Query("DELETE FROM shopping_items")
     suspend fun deleteAllShoppingItems()
