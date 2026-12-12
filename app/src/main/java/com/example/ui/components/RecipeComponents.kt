@@ -453,7 +453,11 @@ private fun LinkFallbackCard(
             }
             Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
             Text(
-                "الأسرع: من ${fallback.platform} اضغط مشاركة ثم حفظ الفيديو، وأرفقه هنا. سيُحفظ المقطع مع الوصفة أيضاً.",
+                if (fallback.platform == "YouTube") {
+                    "الأسرع: افتح الفيديو في YouTube وانسخ وصفه أو نصه (عرض النص) والصقه هنا، أو اختر الفيديو إن كان محفوظاً على جهازك."
+                } else {
+                    "الأسرع: من ${fallback.platform} اضغط مشاركة ثم حفظ الفيديو، وأرفقه هنا. سيُحفظ المقطع مع الوصفة أيضاً."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -461,12 +465,12 @@ private fun LinkFallbackCard(
                 Button(onClick = onPickVideo, modifier = Modifier.testTag("fallback_pick_video")) {
                     Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("إرفاق الفيديو المحفوظ")
+                    Text("اختيار فيديو (الصوت + الشاشة)")
                 }
                 OutlinedButton(onClick = onPickScreenshots) {
                     Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("لقطات شاشة")
+                    Text("إرفاق صور / لقطات شاشة")
                 }
                 OutlinedButton(onClick = onPasteText) {
                     Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))

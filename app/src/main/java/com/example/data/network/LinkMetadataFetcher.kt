@@ -219,7 +219,26 @@ class LinkMetadataFetcher(
         }
     }
 
-    private fun fetchThumbnailAsAttachment(imageUrl: String): com.example.data.media.MediaAttachment? {
+    /**
+     * Stills YouTube makes from the video itself (at about a quarter, half and three
+     * quarters through) plus its cover, so the model sees the dish and any on-screen text
+     * even when it can't watch the video.
+     */
+    suspend fun youtubeFrames(videoId: String): List<com.example.data.media.MediaAttachment> =
+        withContext(Dispatchers.IO) {
+            val base = "https://i.ytimg.com/vi/$videoId"
+            val cover = fetchThumbnailAsAttachment("$base/maxresdefault.jpg", "غلاف فيديو YouTube")
+                ?: fetchThumbnailAsAttachment("$base/hqdefault.jpg", "غلاف فيديو YouTube")
+            val stills = (1..3).mapNotNull { i ->
+                fetchThumbnailAsAttachment("$base/hq$i.jpg", "لقطة $i من فيديو YouTube")
+            }
+            listOfNotNull(cover) + stills
+        }
+
+    private fun fetchThumbnailAsAttachment(
+        imageUrl: String,
+        label: String = "صورة الفيديو المصغرة"
+    ): com.example.data.media.MediaAttachment? {
         return try {
             val req = Request.Builder()
                 .url(imageUrl)
@@ -232,7 +251,7 @@ class LinkMetadataFetcher(
                 com.example.data.media.MediaAttachment(
                     mimeType = "image/jpeg",
                     base64Data = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                    label = "صورة الفيديو المصغرة"
+                    label = label
                 )
             }
         } catch (_: Exception) {

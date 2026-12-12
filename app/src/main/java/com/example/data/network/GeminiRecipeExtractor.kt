@@ -141,21 +141,32 @@ $combinedText
             })
         }
 
+        // Something besides the video itself to read the recipe from.
+        val hasOtherContent = linkContext?.hasUsefulText == true || mediaAttachments.isNotEmpty() ||
+            rawText.replace(linkContext?.url.orEmpty(), "").trim().length >= 40
+        var payload = buildPayload(includeYoutube = youtubeUrl != null)
         val jsonText = if (youtubeUrl != null) {
             try {
-                executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = true))
+                executeWithFallback(apiKey.trim(), model, payload)
             } catch (e: GeminiApiException) {
-                // Private, age-restricted or unsupported videos: retry with page metadata only.
-                if (e.statusCode == 400) {
-                    executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = false))
-                } else {
-                    throw e
+                // Private, age-restricted or unsupported videos come back as a bad request or an
+                // empty answer: try again from the captions, description and frames alone.
+                if (e.statusCode != 400 && e !is GeminiEmptyResponseException) throw e
+                if (!hasOtherContent) throw SourceUnreadableException(YOUTUBE_UNREADABLE)
+                payload = buildPayload(includeYoutube = false)
+                try {
+                    executeWithFallback(apiKey.trim(), model, payload)
+                } catch (_: GeminiEmptyResponseException) {
+                    throw SourceUnreadableException(YOUTUBE_UNREADABLE)
                 }
             }
         } else {
-            executeWithFallback(apiKey.trim(), model, buildPayload(includeYoutube = false))
+            executeWithFallback(apiKey.trim(), model, payload)
         }
-        val json = JSONObject(cleanJsonWrapper(jsonText))
+        // A cut-off or garbled answer gets one more try before giving up.
+        val json = parseJsonOrNull(jsonText)
+            ?: parseJsonOrNull(executeWithFallback(apiKey.trim(), model, payload))
+            ?: throw GeminiEmptyResponseException("MALFORMED")
 
         val platform = linkContext?.platform
             ?: if (mediaAttachments.isNotEmpty()) "فيديو/صورة" else "يدوي"
@@ -238,8 +249,7 @@ $enrichedPostsText
             })
         }
 
-        val jsonText = executeWithFallback(apiKey.trim(), model, payload)
-        val root = JSONObject(cleanJsonWrapper(jsonText))
+        val root = requestJson(apiKey.trim(), model, payload)
         val items = root.optJSONArray("items") ?: JSONArray()
         val postMap = posts.associateBy { it.postId }
 
@@ -341,7 +351,7 @@ ${if (tasteHint.isNotBlank()) "- ذائقة المستخدم (مستخلصة م�
                 put("maxOutputTokens", 16384)
             })
         }
-        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val root = requestJson(apiKey.trim(), model, payload)
         val items = root.optJSONArray("items") ?: JSONArray()
         (0 until items.length()).mapNotNull { i ->
             val item = items.optJSONObject(i) ?: return@mapNotNull null
@@ -412,7 +422,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
                 put("temperature", 0.8)
             })
         }
-        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val root = requestJson(apiKey.trim(), model, payload)
         val items = root.optJSONArray("recipes") ?: JSONArray()
         val recipes = (0 until items.length()).mapNotNull { i ->
             val item = items.optJSONObject(i) ?: return@mapNotNull null
@@ -483,7 +493,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
                 put("maxOutputTokens", 1024)
             })
         }
-        val root = JSONObject(cleanJsonWrapper(executeWithFallback(apiKey.trim(), model, payload)))
+        val root = requestJson(apiKey.trim(), model, payload)
         val keywords = root.optJSONArray("keywords")?.let { k -> (0 until k.length()).map { k.optString(it).trim() } }
             .orEmpty().filter { it.isNotBlank() }
         val name = root.optString("nameAr").trim().ifBlank { query.trim() }
@@ -544,11 +554,17 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
     private suspend fun executeWithFallback(apiKey: String, primaryModel: String, payload: JSONObject): String {
         val tried = mutableSetOf<String>()
         var lastError: GeminiApiException? = null
+        var emptyAnswers = 0
 
         suspend fun attempt(model: String): String? {
             if (!tried.add(model)) return null
             return try {
                 executeGeminiCall(apiKey, model, payload).also { lastWorkingModel = model }
+            } catch (e: GeminiEmptyResponseException) {
+                // An empty answer is often a one-off; one other model gets a try, not all of them.
+                if (!e.worthRetrying || emptyAnswers++ >= 1) throw e
+                lastError = e
+                null
             } catch (e: GeminiApiException) {
                 if (!e.canTryAnotherModel) throw e
                 lastError = e
@@ -634,13 +650,19 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
                 throw GeminiApiException(friendly, response.code, isTransient, modelUnavailable)
             }
 
-            val root = JSONObject(rawBody)
-            val candidates = root.optJSONArray("candidates")
-                ?: throw GeminiApiException("لم يرجع Gemini أي نتائج.", 200, false)
-            if (candidates.length() == 0) {
-                throw GeminiApiException("لم يرجع Gemini أي مرشح للوصفة.", 200, false)
+            val root = try {
+                JSONObject(rawBody)
+            } catch (_: Exception) {
+                throw GeminiEmptyResponseException("MALFORMED")
             }
-            val content = candidates.getJSONObject(0).optJSONObject("content")
+            val candidates = root.optJSONArray("candidates")
+            if (candidates == null || candidates.length() == 0) {
+                // The whole request was refused (promptFeedback.blockReason) or nothing came back.
+                val blocked = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+                throw GeminiEmptyResponseException(blocked.ifBlank { "NO_CANDIDATES" })
+            }
+            val candidate = candidates.getJSONObject(0)
+            val content = candidate.optJSONObject("content")
             val parts = content?.optJSONArray("parts")
             val text = buildString {
                 if (parts != null) {
@@ -650,7 +672,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
                 }
             }
             if (text.isBlank()) {
-                throw GeminiApiException("استجابة Gemini فارغة.", 200, false)
+                throw GeminiEmptyResponseException(candidate.optString("finishReason").ifBlank { "EMPTY" })
             }
             return text
         }
@@ -808,6 +830,18 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
         )
 
         return ExtractedRecipeResult(recipe = recipe, ingredients = ingredients)
+    }
+
+    /** Calls the model and reads its JSON answer, asking once more if the first one is garbled. */
+    private suspend fun requestJson(apiKey: String, model: String, payload: JSONObject): JSONObject =
+        parseJsonOrNull(executeWithFallback(apiKey, model, payload))
+            ?: parseJsonOrNull(executeWithFallback(apiKey, model, payload))
+            ?: throw GeminiEmptyResponseException("MALFORMED")
+
+    private fun parseJsonOrNull(text: String): JSONObject? = try {
+        JSONObject(cleanJsonWrapper(text))
+    } catch (_: Exception) {
+        null
     }
 
     private fun cleanJsonWrapper(raw: String): String {
@@ -994,7 +1028,45 @@ data class GroceryLookup(
     val noteAr: String
 )
 
-class GeminiApiException(
+/** Nothing in the source could be read, even after the fallbacks. The message says why, in Arabic. */
+class SourceUnreadableException(message: String) : Exception(message)
+
+private const val YOUTUBE_UNREADABLE =
+    "لم يتمكن Gemini من مشاهدة فيديو YouTube هذا (قد يكون خاصاً أو مقيّد العمر أو غير متاح في منطقتك)، " +
+        "ولم تكفِ الترجمة ووصف الفيديو لاستخراج الوصفة. اختر الفيديو من جهازك، أو أرفق لقطات شاشة، " +
+        "أو الصق نص الوصفة أو نص الفيديو."
+
+/**
+ * Gemini answered without any text. [reason] is its finishReason or blockReason, which says
+ * whether a retry can help (a one-off or a cut-off answer) or not (blocked content).
+ */
+class GeminiEmptyResponseException(val reason: String) : GeminiApiException(
+    describeEmpty(reason), 200, isTransient = false
+) {
+    val worthRetrying: Boolean get() = reason !in BLOCKED_REASONS
+
+    /** The source itself couldn't be used: blocked, protected, or unreadable. */
+    val isSourceProblem: Boolean get() = reason in BLOCKED_REASONS || reason == "OTHER" || reason == "NO_CANDIDATES"
+
+    companion object {
+        private val BLOCKED_REASONS = setOf("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY")
+
+        fun describeEmpty(reason: String): String = when (reason) {
+            "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY" ->
+                "رفض Gemini قراءة هذا المحتوى لأسباب تتعلق بسياسة الأمان."
+            "RECITATION" ->
+                "امتنع Gemini عن نسخ هذا المحتوى لأنه محمي بحقوق النشر."
+            "MAX_TOKENS" ->
+                "انقطع رد Gemini قبل أن تكتمل الوصفة."
+            "MALFORMED" ->
+                "وصل رد غير مفهوم من Gemini."
+            else ->
+                "لم يتمكن Gemini من قراءة أي وصفة من هذا المحتوى."
+        } + " جرّب مرة أخرى، أو أرفق الفيديو أو لقطات شاشة، أو الصق نص الوصفة."
+    }
+}
+
+open class GeminiApiException(
     message: String,
     val statusCode: Int,
     val isTransient: Boolean,

@@ -25,6 +25,19 @@ object SocialLinks {
         RegexOption.IGNORE_CASE
     )
 
+    private val YOUTUBE_ID = Regex(
+        "(?:youtube\\.com/(?:watch\\?(?:[^#\\s]*&)?v=|shorts/|live/|embed/|v/)|youtu\\.be/|youtube-nocookie\\.com/embed/)([A-Za-z0-9_-]{11})",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isYouTube(url: String): Boolean {
+        val l = url.lowercase()
+        return "youtube.com" in l || "youtu.be" in l || "youtube-nocookie.com" in l
+    }
+
+    /** The 11-character YouTube video id from any link shape (watch, youtu.be, shorts, live, embed), or null. */
+    fun youtubeVideoId(url: String): String? = YOUTUBE_ID.find(url)?.groupValues?.get(1)
+
     /** The first link in shared text, without punctuation that stuck to its end. */
     fun firstUrl(text: String): String? =
         URL_REGEX.find(text)?.value?.trimEnd(*TRAILING)?.takeIf { it.length > 10 }
@@ -46,9 +59,11 @@ object SocialLinks {
     fun tiktokVideoId(url: String): String? =
         TIKTOK_VIDEO.find(url)?.groupValues?.get(3) ?: TIKTOK_MOBILE.find(url)?.groupValues?.get(1)
 
-    /** The canonical form of an Instagram or TikTok link; other links are only trimmed. */
+    /** The canonical form of a YouTube, Instagram or TikTok link; other links are only trimmed. */
     fun normalize(url: String): String {
         val trimmed = url.trim().trimEnd(*TRAILING)
+        // Every YouTube shape becomes the plain watch link, which Gemini can open directly.
+        youtubeVideoId(trimmed)?.let { return "https://www.youtube.com/watch?v=$it" }
         INSTAGRAM_POST.find(trimmed)?.let { m ->
             val kind = if (m.groupValues[1].equals("p", ignoreCase = true)) "p" else "reel"
             return "https://www.instagram.com/$kind/${m.groupValues[2]}/"

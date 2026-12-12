@@ -37,6 +37,9 @@ import com.example.data.network.ExtractedRecipeResult
 import com.example.data.network.GeminiFileUploader
 import com.example.data.network.GeminiRecipeExtractor
 import com.example.data.network.LinkMetadataFetcher
+import com.example.domain.SocialLinks
+import com.example.data.network.GeminiEmptyResponseException
+import com.example.data.network.SourceUnreadableException
 import com.example.data.network.DownloadedVideo
 import com.example.data.network.LinkVideoDownloader
 import com.example.data.network.WebVideoSniffer
@@ -80,9 +83,13 @@ data class CookedDeductionSummary(
  * The add sheet offers other ways in (the downloaded video, screenshots or the caption text)
  * instead of guessing a recipe from the link alone.
  */
-class LinkContentUnavailableException(val platform: String, val url: String) : Exception(
-    "حاول التطبيق تنزيل المقطع تلقائياً، لكن $platform لم يسمح به ولا بقراءة المنشور " +
-        "(قد يكون خاصاً أو يتطلب تسجيل الدخول). أرفق المقطع بعد حفظه، أو لقطات شاشة، أو الصق نص الوصفة."
+class LinkContentUnavailableException(
+    val platform: String,
+    val url: String,
+    reason: String? = null
+) : Exception(
+    reason ?: ("حاول التطبيق تنزيل المقطع تلقائياً، لكن $platform لم يسمح به ولا بقراءة المنشور " +
+        "(قد يكون خاصاً أو يتطلب تسجيل الدخول). أرفق المقطع بعد حفظه، أو لقطات شاشة، أو الصق نص الوصفة.")
 )
 
 /** A step of recipe extraction; [fraction] is set while a file is being uploaded. */
@@ -220,6 +227,11 @@ class RecipeRepository(private val context: Context) {
             } finally {
                 audioExtractor.clearCache()
             }
+            val youtubeId = linkCtx?.takeIf { it.platform == "YouTube" }?.let { SocialLinks.youtubeVideoId(it.url) }
+            if (attachments.isEmpty() && youtubeId != null) {
+                onProgress(ExtractionProgress("جاري جلب لقطات من فيديو YouTube…"))
+                attachments.addAll(linkFetcher.youtubeFrames(youtubeId))
+            }
             if (attachments.isEmpty() && linkCtx?.thumbnailAttachment != null) {
                 attachments.add(linkCtx.thumbnailAttachment)
             }
@@ -233,14 +245,25 @@ class RecipeRepository(private val context: Context) {
                     }
                 )
             )
-            val extracted = geminiExtractor.extractSingleRecipe(
-                apiKey = settings.geminiApiKey,
-                model = settings.geminiModel,
-                rawText = inputTextOrUrl,
-                linkContext = linkCtx,
-                mediaAttachments = attachments,
-                sourcePostId = sourcePostId
-            )
+            val extracted = try {
+                geminiExtractor.extractSingleRecipe(
+                    apiKey = settings.geminiApiKey,
+                    model = settings.geminiModel,
+                    rawText = inputTextOrUrl,
+                    linkContext = linkCtx,
+                    mediaAttachments = attachments,
+                    sourcePostId = sourcePostId
+                )
+            } catch (e: SourceUnreadableException) {
+                // Nothing usable came from the link: offer the other ways in, right in the sheet.
+                if (linkCtx != null && providedUris.isEmpty()) throw LinkContentUnavailableException(linkCtx.platform, linkCtx.url, e.message)
+                throw e
+            } catch (e: GeminiEmptyResponseException) {
+                if (linkCtx != null && providedUris.isEmpty() && e.isSourceProblem) {
+                    throw LinkContentUnavailableException(linkCtx.platform, linkCtx.url, e.message)
+                }
+                throw e
+            }
 
             rememberWorkingModel(settings.geminiModel)
             onProgress(ExtractionProgress("جاري حفظ الوصفة…"))
