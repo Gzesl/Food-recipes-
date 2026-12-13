@@ -40,7 +40,7 @@ interface RecipeDao {
         ingredients: List<RecipeIngredientEntity>
     ): Long {
         val id = insertRecipe(recipe)
-        val mapped = ingredients.mapIndexed { idx, ing ->
+        val mapped = com.example.domain.IngredientConsolidator.consolidate(ingredients).mapIndexed { idx, ing ->
             ing.copy(recipeId = id, sortOrder = idx)
         }
         insertIngredients(mapped)
@@ -58,7 +58,10 @@ interface RecipeDao {
     suspend fun replaceRecipeContent(recipe: RecipeEntity, ingredients: List<RecipeIngredientEntity>) {
         updateRecipe(recipe)
         deleteIngredientsForRecipe(recipe.id)
-        insertIngredients(ingredients.mapIndexed { idx, ing -> ing.copy(id = 0, recipeId = recipe.id, sortOrder = idx) })
+        insertIngredients(
+            com.example.domain.IngredientConsolidator.consolidate(ingredients)
+                .mapIndexed { idx, ing -> ing.copy(id = 0, recipeId = recipe.id, sortOrder = idx) }
+        )
     }
 
     @Update

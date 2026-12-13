@@ -33,6 +33,12 @@ class WasfatiApp : Application() {
             // Starter "وصفات مقترحة" and photos for recipes that have none yet.
             runCatching { repository.ensureBuiltInSuggestions() }
             runCatching { repository.fillMissingDishPhotos() }
+            // One-time tidy of ingredient lists saved before merging was added.
+            val prefs = getSharedPreferences("maintenance", MODE_PRIVATE)
+            if (prefs.getInt("ingredient_cleanup", 0) < 1) {
+                runCatching { repository.consolidateAllIngredients() }
+                    .onSuccess { prefs.edit().putInt("ingredient_cleanup", 1).apply() }
+            }
         }
     }
 }

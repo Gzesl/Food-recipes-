@@ -113,6 +113,8 @@ fun SettingsScreen(
     onResetTaste: () -> Unit = {},
     duplicateState: DuplicateUiState = DuplicateUiState.Idle,
     onScanDuplicates: () -> Unit = {},
+    ingredientCleanupRunning: Boolean = false,
+    onCleanUpIngredients: () -> Unit = {},
     onConfirmRemoveDuplicates: () -> Unit = {},
     onDismissDuplicates: () -> Unit = {},
     onSaveVideoExtractor: (String) -> Unit = {},
@@ -489,6 +491,24 @@ fun SettingsScreen(
                             }
                         )
                     }
+                    OutlinedButton(
+                        onClick = onCleanUpIngredients,
+                        enabled = !ingredientCleanupRunning,
+                        modifier = Modifier.fillMaxWidth().testTag("clean_ingredients_button")
+                    ) {
+                        if (ingredientCleanupRunning) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (ingredientCleanupRunning) "جاري توحيد المكونات…" else "تنظيف وتوحيد المكونات")
+                    }
+                    Text(
+                        text = "يدمج المكونات المكررة داخل كل وصفة (مثل زيت القلي والزيت الساخن) ويجمع كمياتها.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 

@@ -479,9 +479,11 @@ class RecipeRepository(private val context: Context) {
         // Never lose content: a shorter answer is ignored, and an original ingredient the answer
         // dropped is kept as it was.
         if (completed.steps.size < oldSteps.size || completed.ingredients.isEmpty()) return false
-        val newKeys = completed.ingredients.map { IngredientNormalizer.normalizeKey(it.nameAr) }.toSet()
+        // Compared by merge key, so "زيت للقلي" folded into "زيت نباتي" counts as kept, not dropped
+        // (re-adding it would double the amount).
+        val newKeys = completed.ingredients.map { com.example.domain.IngredientConsolidator.mergeKey(it.nameAr) }.toSet()
         val keptOriginals = rw.ingredients.sortedBy { it.sortOrder }
-            .filter { it.normalizedKey.ifBlank { IngredientNormalizer.normalizeKey(it.nameAr) } !in newKeys }
+            .filter { com.example.domain.IngredientConsolidator.mergeKey(it.nameAr) !in newKeys }
         val ingredients = (completed.ingredients.mapIndexed { i, ing ->
             RecipeIngredientEntity(
                 recipeId = recipeId,
@@ -998,6 +1000,26 @@ class RecipeRepository(private val context: Context) {
      * takes over a photo, saved video, favorite mark and cooking count it lacked.
      * Returns how many recipes were deleted.
      */
+    /**
+     * Merges duplicate and variant ingredients in every saved recipe ("زيت للقلي" + "زيت ساخن"
+     * → one "زيت نباتي"), tidies stage suffixes and typos, and keeps everything else as it is.
+     * Returns how many recipes changed and how many rows were folded away.
+     */
+    suspend fun consolidateAllIngredients(): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        var recipes = 0
+        var removedRows = 0
+        for (rw in recipeDao.getAllSnapshot()) {
+            val ordered = rw.ingredients.sortedBy { it.sortOrder }
+            if (!com.example.domain.IngredientConsolidator.wouldChange(ordered)) continue
+            val before = ordered.size
+            recipeDao.replaceRecipeContent(rw.recipe, ordered)
+            val after = recipeDao.getRecipeById(rw.recipe.id)?.ingredients?.size ?: before
+            recipes++
+            removedRows += (before - after).coerceAtLeast(0)
+        }
+        recipes to removedRows
+    }
+
     suspend fun removeDuplicateRecipes(): Int {
         var removed = 0
         for (group in findDuplicateRecipes()) {

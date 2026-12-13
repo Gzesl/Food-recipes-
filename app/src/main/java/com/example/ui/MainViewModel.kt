@@ -1278,6 +1278,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _ingredientCleanupRunning = MutableStateFlow(false)
+    val ingredientCleanupRunning: StateFlow<Boolean> = _ingredientCleanupRunning.asStateFlow()
+
+    /** "تنظيف وتوحيد المكونات": merges duplicate/variant ingredients in all saved recipes. */
+    fun cleanUpIngredients() {
+        if (_ingredientCleanupRunning.value) return
+        _ingredientCleanupRunning.value = true
+        viewModelScope.launch {
+            try {
+                val (recipes, rows) = repository.consolidateAllIngredients()
+                _snackbarEvents.tryEmit(
+                    if (recipes == 0) "المكونات نظيفة: لا يوجد مكرر لتوحيده"
+                    else "تم ترتيب $recipes وصفة ودمج $rows مكوناً مكرراً"
+                )
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر تنظيف المكونات")
+            } finally {
+                _ingredientCleanupRunning.value = false
+            }
+        }
+    }
+
     fun dismissDuplicates() {
         if (_duplicateState.value is DuplicateUiState.Found) _duplicateState.value = DuplicateUiState.Idle
     }
