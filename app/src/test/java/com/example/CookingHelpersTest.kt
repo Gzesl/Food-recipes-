@@ -54,6 +54,23 @@ class CookingHelpersTest {
     }
 
     @Test
+    fun incompleteRecipesAreDetected() {
+        val shortOne = listOf("اقلي الدجاج", "قدّمه")
+        val r1 = RecipeQualityCheck.check(listOf(RecipeQualityCheck.Ingredient("دجاج", false)), shortOne)
+        assertTrue(RecipeQualityCheck.needsCompletion(1, shortOne, r1))
+
+        val ings = listOf("أرز", "دجاج", "بصل", "طماطم", "ملح").map { RecipeQualityCheck.Ingredient(it, false) }
+        val full = listOf(
+            "اغسلي الأرز وانقعيه في الماء نصف ساعة ثم صفّيه جيداً",
+            "قطّعي البصل شرائح رفيعة وحمّريه حتى يصبح ذهبياً",
+            "أضيفي الدجاج وقلّبيه حتى يتغير لونه ثم أضيفي الطماطم والملح",
+            "أضيفي الأرز والماء واتركيه على نار هادئة حتى ينضج ويتشرب الماء"
+        )
+        val r2 = RecipeQualityCheck.check(ings, full)
+        assertTrue(r2.missingFromList.toString(), !RecipeQualityCheck.needsCompletion(ings.size, full, r2))
+    }
+
+    @Test
     fun qualityCheckIsCleanForConsistentRecipe() {
         val report = RecipeQualityCheck.check(
             listOf(

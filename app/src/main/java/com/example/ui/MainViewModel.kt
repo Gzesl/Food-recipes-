@@ -1432,15 +1432,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val preview = _completionState.value as? CompletionUiState.Preview ?: return
         _completionState.value = CompletionUiState.Idle
         viewModelScope.launch {
-            repository.applyCompletion(preview.recipeId, preview.result)
-            _snackbarEvents.tryEmit("حُفظت الوصفة المُكمّلة؛ الإضافات معلّمة للمراجعة")
+            val saved = repository.applyCompletion(preview.recipeId, preview.result)
+            _snackbarEvents.tryEmit(
+                if (saved) "حُفظت الوصفة المُكمّلة؛ الإضافات معلّمة للمراجعة"
+                else "جاءت النتيجة أقصر من الوصفة الحالية، فلم تُغيَّر"
+            )
         }
+    }
+
+    // ---- "تصحيح وتكميل الوجبات": the same completion across many recipes ----
+
+    private val _batchCompletion = MutableStateFlow<BatchCompletionUiState>(BatchCompletionUiState.Idle)
+    val batchCompletion: StateFlow<BatchCompletionUiState> = _batchCompletion.asStateFlow()
+    private var batchJob: Job? = null
+
+    /** Counts for the batch dialog: how many recipes each choice would cover. */
+    suspend fun batchCounts(): BatchCounts {
+        val all = repository.completionCandidates()
+        return BatchCounts(
+            total = all.size,
+            verified = all.count { it.isVerified },
+            incomplete = all.count { it.incomplete && !it.isVerified },
+            incompleteWithVerified = all.count { it.incomplete },
+            unreviewed = all.count { !it.isVerified }
+        )
+    }
+
+    fun startBatchCompletion(scope: RecipeRepository.CompletionScope, includeVerified: Boolean) {
+        if (batchJob?.isActive == true) return
+        if (settings.value.geminiApiKey.isBlank()) {
+            _snackbarEvents.tryEmit("أضف مفتاح Gemini من الإعدادات لاستخدام تصحيح وتكميل الوجبات")
+            return
+        }
+        batchJob = viewModelScope.launch {
+            val targets = repository.selectForCompletion(repository.completionCandidates(), scope, includeVerified)
+            if (targets.isEmpty()) {
+                _batchCompletion.value = BatchCompletionUiState.Done(0, 0, 0, 0, "لا توجد وصفات تحتاج تكميلاً بهذا الاختيار")
+                return@launch
+            }
+            var updated = 0
+            var unchanged = 0
+            var failed = 0
+            var stopReason: String? = null
+            for ((index, c) in targets.withIndex()) {
+                _batchCompletion.value = BatchCompletionUiState.Running(index, targets.size, c.title, updated, failed)
+                try {
+                    val result = repository.completeRecipe(c.id)
+                    if (repository.applyCompletion(c.id, result)) updated++ else unchanged++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: com.example.data.network.GeminiApiException) {
+                    failed++
+                    // A bad key or a refused request will fail for every recipe: stop early.
+                    if (!e.isTransient && !e.isModelUnavailable && e !is com.example.data.network.GeminiEmptyResponseException) {
+                        stopReason = e.localizedMessage
+                        break
+                    }
+                    delay(4000)
+                } catch (e: Exception) {
+                    failed++
+                }
+                _batchCompletion.value = BatchCompletionUiState.Running(index + 1, targets.size, c.title, updated, failed)
+                // A short pause between recipes keeps within the free request limits.
+                if (index < targets.lastIndex) delay(1500)
+            }
+            val checked = updated + unchanged + failed
+            _batchCompletion.value = BatchCompletionUiState.Done(checked, updated, unchanged, failed, stopReason)
+        }
+        batchJob?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                val running = _batchCompletion.value as? BatchCompletionUiState.Running
+                _batchCompletion.value = BatchCompletionUiState.Done(
+                    running?.done ?: 0, running?.updated ?: 0, (running?.done ?: 0) - (running?.updated ?: 0) - (running?.failed ?: 0), running?.failed ?: 0, "أُوقف التكميل؛ ما اكتمل قبل الإيقاف محفوظ"
+                )
+            }
+        }
+    }
+
+    fun cancelBatchCompletion() {
+        batchJob?.cancel()
+    }
+
+    fun dismissBatchCompletion() {
+        if (_batchCompletion.value is BatchCompletionUiState.Done) _batchCompletion.value = BatchCompletionUiState.Idle
     }
 
     fun dismissCompletion() {
         if (_completionState.value is CompletionUiState.Preview) _completionState.value = CompletionUiState.Idle
     }
 
+}
+
+data class BatchCounts(
+    val total: Int,
+    val verified: Int,
+    val incomplete: Int,
+    val incompleteWithVerified: Int,
+    val unreviewed: Int
+)
+
+sealed class BatchCompletionUiState {
+    data object Idle : BatchCompletionUiState()
+    data class Running(val done: Int, val total: Int, val currentTitle: String, val updated: Int, val failed: Int) : BatchCompletionUiState()
+    data class Done(val checked: Int, val updated: Int, val unchanged: Int, val failed: Int, val note: String?) : BatchCompletionUiState()
 }
 
 /** "تحسين وتكميل الوصفة": asking, then a preview of what would change, applied only on confirm. */

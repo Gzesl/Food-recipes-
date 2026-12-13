@@ -469,10 +469,20 @@ class RecipeRepository(private val context: Context) {
      * Saves the completed recipe in place: same id, photo, media and history. Added ingredients
      * are marked estimated and added steps are remembered, so both show flagged until reviewed.
      */
-    suspend fun applyCompletion(recipeId: Long, completed: CompletedRecipe) {
-        val rw = recipeDao.getRecipeById(recipeId) ?: return
+    suspend fun applyCompletion(recipeId: Long, completed: CompletedRecipe): Boolean {
+        val rw = recipeDao.getRecipeById(recipeId) ?: return false
         val old = rw.recipe
-        val ingredients = completed.ingredients.mapIndexed { i, ing ->
+        val oldSteps = runCatching {
+            val arr = org.json.JSONArray(old.stepsJson)
+            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+        // Never lose content: a shorter answer is ignored, and an original ingredient the answer
+        // dropped is kept as it was.
+        if (completed.steps.size < oldSteps.size || completed.ingredients.isEmpty()) return false
+        val newKeys = completed.ingredients.map { IngredientNormalizer.normalizeKey(it.nameAr) }.toSet()
+        val keptOriginals = rw.ingredients.sortedBy { it.sortOrder }
+            .filter { it.normalizedKey.ifBlank { IngredientNormalizer.normalizeKey(it.nameAr) } !in newKeys }
+        val ingredients = (completed.ingredients.mapIndexed { i, ing ->
             RecipeIngredientEntity(
                 recipeId = recipeId,
                 nameAr = ing.nameAr,
@@ -483,7 +493,7 @@ class RecipeRepository(private val context: Context) {
                 halalNote = ing.halalNote,
                 sortOrder = i
             )
-        }
+        } + keptOriginals.map { it.copy(id = 0) })
         val stepsJson = org.json.JSONArray().apply { completed.steps.forEach { put(it.first) } }.toString()
         val addedJson = org.json.JSONArray().apply { completed.steps.filter { it.second }.forEach { put(it.first) } }.toString()
         recipeDao.replaceRecipeContent(
@@ -496,7 +506,40 @@ class RecipeRepository(private val context: Context) {
             ),
             ingredients
         )
+        return true
     }
+
+    enum class CompletionScope { INCOMPLETE, UNREVIEWED, ALL }
+
+    data class CompletionCandidate(val id: Long, val title: String, val isVerified: Boolean, val incomplete: Boolean)
+
+    /** The user's own recipes with whether each looks incomplete, for the batch completion. */
+    suspend fun completionCandidates(): List<CompletionCandidate> =
+        recipeDao.getAllSnapshot().filter { !it.recipe.isSuggested }.map { rw ->
+            val steps = runCatching {
+                val arr = org.json.JSONArray(rw.recipe.stepsJson)
+                (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+            }.getOrDefault(emptyList())
+            val report = com.example.domain.RecipeQualityCheck.check(
+                rw.ingredients.map { com.example.domain.RecipeQualityCheck.Ingredient(it.nameAr, it.isEstimated) },
+                steps
+            )
+            CompletionCandidate(
+                id = rw.recipe.id,
+                title = rw.recipe.titleAr,
+                isVerified = rw.recipe.isVerified,
+                incomplete = com.example.domain.RecipeQualityCheck.needsCompletion(rw.ingredients.size, steps, report)
+            )
+        }
+
+    fun selectForCompletion(all: List<CompletionCandidate>, scope: CompletionScope, includeVerified: Boolean) =
+        all.filter { c ->
+            (includeVerified || !c.isVerified) && when (scope) {
+                CompletionScope.INCOMPLETE -> c.incomplete
+                CompletionScope.UNREVIEWED -> !c.isVerified
+                CompletionScope.ALL -> true
+            }
+        }
 
     /** Uses one of the recipe's stills as its dish photo. */
     suspend fun setRecipePhotoFromFile(recipeId: Long, file: File): Boolean {

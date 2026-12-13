@@ -183,6 +183,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val recipes by viewModel.filteredRecipes.collectAsStateWithLifecycle()
+    val batchCompletion by viewModel.batchCompletion.collectAsStateWithLifecycle()
     val allRecipes by viewModel.allRecipes.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
@@ -450,7 +451,12 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                                 restoreState = true
                             }
                         },
-                        onOpenMealPlan = { navController.navigate(Routes.MEAL_PLAN) }
+                        onOpenMealPlan = { navController.navigate(Routes.MEAL_PLAN) },
+                        batchCompletion = batchCompletion,
+                        loadBatchCounts = { viewModel.batchCounts() },
+                        onStartBatchCompletion = viewModel::startBatchCompletion,
+                        onCancelBatchCompletion = viewModel::cancelBatchCompletion,
+                        onDismissBatchCompletion = viewModel::dismissBatchCompletion
                     )
                 }
 

@@ -62,6 +62,22 @@ object RecipeQualityCheck {
         )
     }
 
+    /**
+     * Whether a saved recipe looks incomplete enough to be worth completing: very few
+     * ingredients or steps, steps that are too short to cook from, or items the steps use but the
+     * list lacks.
+     */
+    fun needsCompletion(ingredientCount: Int, steps: List<String>, report: Report): Boolean =
+        ingredientCount < MIN_INGREDIENTS ||
+            steps.size < MIN_STEPS ||
+            steps.sumOf { it.length } < MIN_STEP_CHARS ||
+            report.missingFromList.isNotEmpty() ||
+            report.unusedInSteps.size >= 2
+
+    private const val MIN_INGREDIENTS = 4
+    private const val MIN_STEPS = 4
+    private const val MIN_STEP_CHARS = 140
+
     // ---- text folding ----
 
     private val DIACRITICS = Regex("[ً-ٰٟـ]")

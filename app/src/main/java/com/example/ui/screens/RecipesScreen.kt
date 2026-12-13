@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import com.example.ui.components.BatchCompletionCard
+import com.example.ui.BatchCompletionUiState
+import com.example.ui.BatchCounts
+import com.example.data.repository.RecipeRepository
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -117,6 +121,11 @@ fun RecipesScreen(
     onGenerateSuggestions: (String) -> Unit,
     onOpenCookNow: () -> Unit,
     onOpenMealPlan: () -> Unit = {},
+    batchCompletion: BatchCompletionUiState = BatchCompletionUiState.Idle,
+    loadBatchCounts: suspend () -> BatchCounts = { BatchCounts(0, 0, 0, 0, 0) },
+    onStartBatchCompletion: (RecipeRepository.CompletionScope, Boolean) -> Unit = { _, _ -> },
+    onCancelBatchCompletion: () -> Unit = {},
+    onDismissBatchCompletion: () -> Unit = {},
     forYouRecipes: List<RecipeDisplayModel> = emptyList(),
     modifier: Modifier = Modifier
 ) {
@@ -156,6 +165,18 @@ fun RecipesScreen(
                         onOpenAddRecipe = onOpenAddRecipe,
                         onOpenTelegramImport = onOpenTelegramImport
                     )
+                }
+
+                if (totalCount > 0) {
+                    item {
+                        BatchCompletionCard(
+                            state = batchCompletion,
+                            loadCounts = loadBatchCounts,
+                            onStart = onStartBatchCompletion,
+                            onCancel = onCancelBatchCompletion,
+                            onDismiss = onDismissBatchCompletion
+                        )
+                    }
                 }
 
                 item {
