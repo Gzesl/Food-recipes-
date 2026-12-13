@@ -58,6 +58,8 @@ import com.example.domain.IngredientStockMatch
 import com.example.domain.ServingScaler
 import com.example.domain.ShoppingMerge
 import com.example.data.local.MealPlanEntity
+import com.example.data.media.MediaSource
+import com.example.data.network.CompletedRecipe
 import com.example.data.local.MealPlanWithRecipe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -278,7 +280,23 @@ class RecipeRepository(private val context: Context) {
             onProgress(ExtractionProgress("جاري تجهيز صورة الطبق والمقطع…"))
             val staged = staging.await()
             ensureDishPhoto(id, mediaUris, linkCtx?.thumbnailUrl.orEmpty(), staged?.bestFrame)
-            staged?.let { mediaStore.commit(it, id) }
+            staged?.let {
+                val origin = when {
+                    downloaded != null -> "تنزيل تلقائي من ${linkCtx?.platform ?: "الرابط"}"
+                    else -> "ملف من الجهاز أو مشاركة إلى التطبيق"
+                }
+                val saved = recipeDao.getRecipeById(id)?.recipe
+                mediaStore.commit(
+                    it, id,
+                    MediaSource(
+                        origin = origin,
+                        sourceUrl = saved?.sourceUrl ?: linkCtx?.url.orEmpty(),
+                        sourcePostId = saved?.sourcePostId.orEmpty(),
+                        platform = saved?.sourcePlatform ?: linkCtx?.platform.orEmpty(),
+                        recipeTitle = saved?.titleAr.orEmpty()
+                    )
+                )
+            }
             id
         } catch (e: Throwable) {
             staging.cancel()
@@ -352,7 +370,132 @@ class RecipeRepository(private val context: Context) {
         if (current.isBlank()) {
             staged.bestFrame?.let { imageStore.saveFromFile(it) }?.let { recipeDao.setThumbnail(recipeId, it) }
         }
-        return mediaStore.commit(staged, recipeId)
+        val recipe = recipeDao.getRecipeById(recipeId)?.recipe
+        return mediaStore.commit(
+            staged, recipeId,
+            MediaSource(
+                origin = "أُرفق لاحقاً من الجهاز",
+                sourceUrl = recipe?.sourceUrl.orEmpty(),
+                sourcePostId = recipe?.sourcePostId.orEmpty(),
+                platform = recipe?.sourcePlatform.orEmpty(),
+                recipeTitle = recipe?.titleAr.orEmpty()
+            )
+        )
+    }
+
+    /**
+     * Looks again for a clip of this recipe that the app already has: media set aside after a
+     * backup restore or duplicate cleanup, or a download of its link still in the cache.
+     * Returns a short Arabic report.
+     */
+    suspend fun recheckRecipeMedia(recipeId: Long): String {
+        val recipe = recipeDao.getRecipeById(recipeId)?.recipe ?: return "لم تُعثر على الوصفة."
+        val before = mediaStore.load(recipeId)
+        if (before.video != null) {
+            mediaStore.ensureSource(recipeId, sourceFor(recipe, "محفوظ على الجهاز"))
+            return "المقطع محفوظ على الجهاز ويعمل."
+        }
+        if (mediaStore.recoverFromOrphans(recipeId, recipe.sourceUrl, recipe.sourcePostId, recipe.titleAr)) {
+            return "عُثر على مقطع محفوظ سابقاً لهذه الوصفة وأُعيد ربطه."
+        }
+        val cached = videoDownloader.cachedClipFor(recipe.sourceUrl)
+        if (cached != null) {
+            val staged = mediaStore.stage(listOf(cached.uri))
+            if (staged != null) {
+                mediaStore.commit(staged, recipeId, sourceFor(recipe, "تنزيل سابق من ${recipe.sourcePlatform.ifBlank { "الرابط" }}"))
+                videoDownloader.delete(cached)
+                return "عُثر على مقطع منزّل سابقاً من رابط الوصفة وحُفظ معها."
+            }
+        }
+        return when {
+            before.hasStills -> "لا يوجد مقطع محفوظ، لكن لقطات الوصفة موجودة. يمكنك إرفاق المقطع من الجهاز."
+            recipe.sourceUrl.isNotBlank() -> "لا يوجد مقطع محفوظ لهذه الوصفة. افتح الرابط واحفظ المقطع ثم أرفقه، أو استخدم تحسين وتكميل الوصفة."
+            else -> "لا يوجد مقطع محفوظ لهذه الوصفة على الجهاز."
+        }
+    }
+
+    /** At start: links set-aside clips back to recipes and records the source of older media. */
+    suspend fun relinkAllMedia() {
+        for (rw in recipeDao.getAllSnapshot()) {
+            val r = rw.recipe
+            val media = mediaStore.load(r.id)
+            if (media.video == null) {
+                mediaStore.recoverFromOrphans(r.id, r.sourceUrl, r.sourcePostId, r.titleAr)
+            } else if (media.source == null) {
+                mediaStore.ensureSource(r.id, sourceFor(r, "محفوظ على الجهاز"))
+            }
+        }
+    }
+
+    private fun sourceFor(r: com.example.data.local.RecipeEntity, origin: String) = MediaSource(
+        origin = origin,
+        sourceUrl = r.sourceUrl,
+        sourcePostId = r.sourcePostId,
+        platform = r.sourcePlatform,
+        recipeTitle = r.titleAr
+    )
+
+    // ---- "تحسين وتكميل الوصفة" ----
+
+    /** Normalized keys of the recipe's current ingredients. */
+    suspend fun loadRecipeIngredientNames(recipeId: Long): Set<String> =
+        recipeDao.getRecipeById(recipeId)?.ingredients.orEmpty()
+            .map { it.normalizedKey.ifBlank { IngredientNormalizer.normalizeKey(it.nameAr) } }.toSet()
+
+    /** Asks for a completed version of the recipe; nothing is saved until [applyCompletion]. */
+    suspend fun completeRecipe(recipeId: Long): CompletedRecipe {
+        val rw = recipeDao.getRecipeById(recipeId) ?: throw IllegalStateException("لم تُعثر على الوصفة.")
+        val settings = settingsStore.getSnapshot()
+        val r = rw.recipe
+        val steps = runCatching {
+            val arr = org.json.JSONArray(r.stepsJson)
+            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+        val result = geminiExtractor.completeRecipe(
+            apiKey = settings.geminiApiKey,
+            model = settings.geminiModel,
+            titleAr = r.titleAr,
+            summaryAr = r.summaryAr,
+            servings = r.servings,
+            ingredients = rw.ingredients,
+            steps = steps,
+            sourceText = r.extractedVisualText
+        )
+        rememberWorkingModel(settings.geminiModel)
+        return result
+    }
+
+    /**
+     * Saves the completed recipe in place: same id, photo, media and history. Added ingredients
+     * are marked estimated and added steps are remembered, so both show flagged until reviewed.
+     */
+    suspend fun applyCompletion(recipeId: Long, completed: CompletedRecipe) {
+        val rw = recipeDao.getRecipeById(recipeId) ?: return
+        val old = rw.recipe
+        val ingredients = completed.ingredients.mapIndexed { i, ing ->
+            RecipeIngredientEntity(
+                recipeId = recipeId,
+                nameAr = ing.nameAr,
+                normalizedKey = IngredientNormalizer.normalizeKey(ing.nameAr),
+                quantity = ing.quantity,
+                unit = ing.unit,
+                isEstimated = ing.isEstimated || ing.isAdded,
+                halalNote = ing.halalNote,
+                sortOrder = i
+            )
+        }
+        val stepsJson = org.json.JSONArray().apply { completed.steps.forEach { put(it.first) } }.toString()
+        val addedJson = org.json.JSONArray().apply { completed.steps.filter { it.second }.forEach { put(it.first) } }.toString()
+        recipeDao.replaceRecipeContent(
+            old.copy(
+                stepsJson = stepsJson,
+                completedStepsJson = addedJson,
+                hasEstimatedQuantities = old.hasEstimatedQuantities || ingredients.any { it.isEstimated },
+                isVerified = false,
+                summaryAr = old.summaryAr
+            ),
+            ingredients
+        )
     }
 
     /** Uses one of the recipe's stills as its dish photo. */

@@ -23,6 +23,7 @@ class WasfatiApp : Application() {
         appScope.launch {
             // Drop saved videos of recipes that no longer exist, before any new import starts.
             runCatching { repository.pruneRecipeMedia() }
+            runCatching { repository.relinkAllMedia() }
             val store = SettingsStore(this@WasfatiApp)
             store.migrateRetiredGeminiModel()
             val settings = store.getSnapshot()

@@ -218,6 +218,7 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val timerClock by viewModel.timerClock.collectAsStateWithLifecycle()
     val planWeekStart by viewModel.planWeekStart.collectAsStateWithLifecycle()
     val mealPlan by viewModel.mealPlan.collectAsStateWithLifecycle()
+    val completionState by viewModel.completionState.collectAsStateWithLifecycle()
     var addToPlanRecipe by remember { mutableStateOf<Pair<Long, String>?>(null) }
     val context = LocalContext.current
 
@@ -590,6 +591,9 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                             viewModel.startTimer(recipeId, detail?.data?.recipe?.titleAr.orEmpty(), key, label, seconds)
                         },
                         onCancelTimer = viewModel::cancelTimer,
+                        onRecheckMedia = viewModel::recheckRecipeMedia,
+                        onCompleteRecipe = viewModel::requestCompletion,
+                        completionWorking = (completionState as? com.example.ui.CompletionUiState.Working)?.recipeId == recipeId,
                         onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
                         onUpdateIngredient = viewModel::updateIngredient,
                         onDeleteIngredient = viewModel::deleteIngredient,
@@ -663,6 +667,14 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                 }
             }
         }
+    }
+
+    (completionState as? com.example.ui.CompletionUiState.Preview)?.let { preview ->
+        com.example.ui.screens.CompletionPreviewDialog(
+            preview = preview,
+            onApply = viewModel::applyCompletion,
+            onDismiss = viewModel::dismissCompletion
+        )
     }
 
     addToPlanRecipe?.let { (id, title) ->

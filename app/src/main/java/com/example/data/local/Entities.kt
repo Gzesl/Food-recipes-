@@ -46,7 +46,9 @@ data class RecipeEntity(
     /** Well-known English dish name, used to look up a dish photo. */
     @ColumnInfo(defaultValue = "''") val dishNameEn: String = "",
     /** The user checked the ingredients and steps against the source ("تمت المراجعة"). */
-    @ColumnInfo(defaultValue = "0") val isVerified: Boolean = false
+    @ColumnInfo(defaultValue = "0") val isVerified: Boolean = false,
+    /** Steps added by "تحسين وتكميل الوصفة" (JSON array of their text), shown flagged until reviewed. */
+    @ColumnInfo(defaultValue = "'[]'") val completedStepsJson: String = "[]"
 )
 
 @Entity(

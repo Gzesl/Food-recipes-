@@ -247,6 +247,16 @@ class LinkVideoDownloader(private val context: Context) {
         video?.file?.delete()
     }
 
+    /** A clip of this link still in the download cache (from an interrupted or earlier run). */
+    fun cachedClipFor(pageUrl: String): DownloadedVideo? {
+        if (pageUrl.isBlank()) return null
+        val f = File(dir, "clip_${hash(pageUrl)}.mp4")
+        if (!f.isFile || f.length() < 32 * 1024) return null
+        return runCatching {
+            DownloadedVideo(f, FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f), f.length())
+        }.getOrNull()
+    }
+
     /** Clears clips left behind by an interrupted extraction. */
     fun clearOld() {
         val cutoff = System.currentTimeMillis() - 6 * 60 * 60 * 1000L

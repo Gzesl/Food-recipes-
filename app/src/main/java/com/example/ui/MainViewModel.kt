@@ -1225,6 +1225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val res = repository.importBackup(uri)
+                // Restored recipes get new ids: link their saved clips back to them.
+                runCatching {
+                    repository.pruneRecipeMedia()
+                    repository.relinkAllMedia()
+                }
+                _mediaVersion.value++
                 val skipped = if (res.duplicatesSkipped > 0) "، وتُخطّيت ${res.duplicatesSkipped} وصفة موجودة مسبقاً" else ""
                 _snackbarEvents.tryEmit("تمت استعادة ${res.recipesCount} وصفة و ${res.pantryCount} عنصر مخزون$skipped")
             } catch (e: Exception) {
@@ -1384,6 +1390,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }
+
+    // ---- Saved clips and "تحسين وتكميل الوصفة" ----
+
+    fun recheckRecipeMedia(recipeId: Long) {
+        viewModelScope.launch {
+            val msg = runCatching { repository.recheckRecipeMedia(recipeId) }
+                .getOrElse { it.localizedMessage ?: "تعذر فحص المقاطع المحفوظة" }
+            _mediaVersion.value++
+            _snackbarEvents.tryEmit(msg)
+        }
+    }
+
+    private val _completionState = MutableStateFlow<CompletionUiState>(CompletionUiState.Idle)
+    val completionState: StateFlow<CompletionUiState> = _completionState.asStateFlow()
+
+    fun requestCompletion(recipeId: Long) {
+        if (_completionState.value is CompletionUiState.Working) return
+        if (settings.value.geminiApiKey.isBlank()) {
+            _snackbarEvents.tryEmit("أضف مفتاح Gemini من الإعدادات لاستخدام تحسين وتكميل الوصفة")
+            return
+        }
+        _completionState.value = CompletionUiState.Working(recipeId)
+        viewModelScope.launch {
+            try {
+                val current = repository.loadRecipeIngredientNames(recipeId)
+                val result = repository.completeRecipe(recipeId)
+                val added = result.ingredients.filter { it.isAdded || com.example.domain.IngredientNormalizer.normalizeKey(it.nameAr) !in current }
+                    .map { it.nameAr }
+                _completionState.value = CompletionUiState.Preview(recipeId, result, added, result.steps.count { it.second })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _completionState.value = CompletionUiState.Idle
+                _snackbarEvents.tryEmit(e.localizedMessage ?: "تعذر تحسين الوصفة، حاول مرة أخرى")
+            }
+        }
+    }
+
+    fun applyCompletion() {
+        val preview = _completionState.value as? CompletionUiState.Preview ?: return
+        _completionState.value = CompletionUiState.Idle
+        viewModelScope.launch {
+            repository.applyCompletion(preview.recipeId, preview.result)
+            _snackbarEvents.tryEmit("حُفظت الوصفة المُكمّلة؛ الإضافات معلّمة للمراجعة")
+        }
+    }
+
+    fun dismissCompletion() {
+        if (_completionState.value is CompletionUiState.Preview) _completionState.value = CompletionUiState.Idle
+    }
+
+}
+
+/** "تحسين وتكميل الوصفة": asking, then a preview of what would change, applied only on confirm. */
+sealed class CompletionUiState {
+    data object Idle : CompletionUiState()
+    data class Working(val recipeId: Long) : CompletionUiState()
+    data class Preview(
+        val recipeId: Long,
+        val result: com.example.data.network.CompletedRecipe,
+        val addedIngredients: List<String>,
+        val addedSteps: Int
+    ) : CompletionUiState()
 }
 
 data class CookingTimer(

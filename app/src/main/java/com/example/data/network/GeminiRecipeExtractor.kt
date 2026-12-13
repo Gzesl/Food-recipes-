@@ -459,6 +459,121 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
         )
     }
 
+    /**
+     * "تحسين وتكميل الوصفة": completes a saved recipe from its own title, ingredients and steps
+     * (and any text read from its source). Additions are marked so the user can review them.
+     */
+    suspend fun completeRecipe(
+        apiKey: String,
+        model: String,
+        titleAr: String,
+        summaryAr: String,
+        servings: Int,
+        ingredients: List<RecipeIngredientEntity>,
+        steps: List<String>,
+        sourceText: String
+    ): CompletedRecipe = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) {
+            "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
+        }
+        val ingText = ingredients.sortedBy { it.sortOrder }.joinToString("\n") {
+            "- ${it.nameAr}: ${IngredientNormalizer.formatQuantity(it.quantity)} ${it.unit}" + if (it.isEstimated) " (تقديري)" else ""
+        }.ifBlank { "(لا توجد مكونات)" }
+        val stepText = steps.mapIndexed { i, st -> "${i + 1}. $st" }.joinToString("\n").ifBlank { "(لا توجد خطوات)" }
+        val prompt = """
+أنت طاهٍ خبير تراجع وصفة محفوظة في تطبيق طبخ حلال. الوصفة قد تكون ناقصة لأنها استُخرجت آلياً.
+
+اسم الطبق: $titleAr
+${if (summaryAr.isNotBlank()) "الوصف: $summaryAr\n" else ""}عدد الحصص: $servings
+
+المكونات الحالية:
+$ingText
+
+الخطوات الحالية:
+$stepText
+${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (للاستئناس):\n${sourceText.take(6000)}\n" else ""}
+المطلوب:
+- أعد كتابة الوصفة كاملة: كل المكونات الحالية تبقى بأسمائها ومقاديرها كما هي (صحح الإملاء فقط)، ولا تحذف أي مكون.
+- أضف المكونات الناقصة التي تحتاجها الخطوات أو يحتاجها هذا الطبق بشكل أساسي (مثل الزيت أو الملح أو مكونات الصلصة أو التغليف أو الحشوة)، وضع لكل مكون مضاف `isAdded = true` و`isEstimated = true` مع مقدار معقول لعدد الحصص.
+- أكمل الخطوات الناقصة ورتّبها ترتيباً منطقياً (التحضير، الحشو أو التتبيل، التغليف، الطبخ، الصلصة، الدمج، التقديم). كل خطوة جديدة أو مُعادة الصياغة بمعلومة جديدة تأخذ `isAdded = true`، والخطوات الأصلية `isAdded = false` مع إبقاء معناها.
+- اذكر المدد ودرجات الحرارة المعتادة في الخطوات المضافة فقط إذا كانت ضرورية، بأرقام واضحة.
+- كل المكونات حلال: لا خنزير ولا كحول؛ إن وُجد شيء منها استبدله ببديل حلال واذكر ذلك في `changesAr`.
+- `changesAr`: جملة أو جملتان تلخصان ما أُضيف أو أُعيد ترتيبه.
+- الوحدات: جم، كجم، مل، لتر، كوب، ملعقة كبيرة، ملعقة صغيرة، حبة، فص، رشة، علبة، حزمة.
+        """.trimIndent()
+        val schema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("ingredients", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("nameAr", JSONObject().put("type", "STRING"))
+                            put("quantity", JSONObject().put("type", "NUMBER"))
+                            put("unit", JSONObject().put("type", "STRING"))
+                            put("isEstimated", JSONObject().put("type", "BOOLEAN"))
+                            put("isAdded", JSONObject().put("type", "BOOLEAN"))
+                        })
+                        put("required", JSONArray(listOf("nameAr", "quantity", "unit", "isEstimated", "isAdded")))
+                    })
+                })
+                put("steps", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("text", JSONObject().put("type", "STRING"))
+                            put("isAdded", JSONObject().put("type", "BOOLEAN"))
+                        })
+                        put("required", JSONArray(listOf("text", "isAdded")))
+                    })
+                })
+                put("changesAr", JSONObject().put("type", "STRING"))
+            })
+            put("required", JSONArray(listOf("ingredients", "steps", "changesAr")))
+        }
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("responseSchema", schema)
+                put("maxOutputTokens", 8192)
+            })
+        }
+        val root = requestJson(apiKey.trim(), model, payload)
+        val outIng = mutableListOf<CompletedIngredient>()
+        val ingArr = root.optJSONArray("ingredients") ?: JSONArray()
+        for (i in 0 until ingArr.length()) {
+            val o = ingArr.optJSONObject(i) ?: continue
+            val name = o.optString("nameAr").trim()
+            if (name.isBlank()) continue
+            val sanitized = HalalSanitizer.sanitizeIngredient(name, "", titleAr)
+            if (HalalSanitizer.isExplicitlyNonHalal(sanitized.nameAr)) continue
+            outIng += CompletedIngredient(
+                nameAr = sanitized.nameAr,
+                quantity = o.optDouble("quantity", 1.0).let { if (it.isNaN() || it <= 0.0) 1.0 else it },
+                unit = IngredientNormalizer.normalizeUnit(o.optString("unit", "حبة")),
+                isEstimated = o.optBoolean("isEstimated", false),
+                isAdded = o.optBoolean("isAdded", false),
+                halalNote = sanitized.halalNote
+            )
+        }
+        val outSteps = mutableListOf<Pair<String, Boolean>>()
+        val stArr = root.optJSONArray("steps") ?: JSONArray()
+        for (i in 0 until stArr.length()) {
+            val o = stArr.optJSONObject(i) ?: continue
+            val text = o.optString("text").trim()
+            if (text.isBlank()) continue
+            outSteps += HalalSanitizer.sanitizeStepText(text, titleAr).first to o.optBoolean("isAdded", false)
+        }
+        if (outIng.isEmpty() || outSteps.isEmpty()) throw GeminiEmptyResponseException("MALFORMED")
+        CompletedRecipe(outIng, outSteps, root.optString("changesAr").trim())
+    }
+
     /** Names and files an ingredient or store item the local catalog does not know. */
     suspend fun lookupGroceryItem(apiKey: String, model: String, query: String): GroceryLookup = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) {
@@ -1071,6 +1186,22 @@ data class GroceryLookup(
     val keywords: List<String>,
     val isHalal: Boolean,
     val noteAr: String
+)
+
+data class CompletedIngredient(
+    val nameAr: String,
+    val quantity: Double,
+    val unit: String,
+    val isEstimated: Boolean,
+    val isAdded: Boolean,
+    val halalNote: String
+)
+
+/** The result of "تحسين وتكميل الوصفة": steps carry whether they were added or reworded. */
+data class CompletedRecipe(
+    val ingredients: List<CompletedIngredient>,
+    val steps: List<Pair<String, Boolean>>,
+    val changesAr: String
 )
 
 /** Nothing in the source could be read, even after the fallbacks. The message says why, in Arabic. */

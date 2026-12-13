@@ -7,6 +7,7 @@ import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import kotlin.math.max
@@ -21,11 +22,40 @@ data class RecipeMedia(
     val video: File? = null,
     val videoDurationMs: Long = 0L,
     val frames: List<ReferenceFrame> = emptyList(),
-    val images: List<File> = emptyList()
+    val images: List<File> = emptyList(),
+    /** Where the saved clip came from; null for media saved before this was tracked. */
+    val source: MediaSource? = null
 ) {
     val isEmpty: Boolean get() = video == null && frames.isEmpty() && images.isEmpty()
     val hasStills: Boolean get() = frames.isNotEmpty() || images.isNotEmpty()
     val videoSizeBytes: Long get() = video?.length() ?: 0L
+}
+
+/** Where a recipe's saved clip came from, kept next to it as `source.json`. */
+data class MediaSource(
+    /** How it was obtained, in Arabic: "تنزيل تلقائي من TikTok", "ملف من الجهاز أو مشاركة"… */
+    val origin: String,
+    val sourceUrl: String = "",
+    val sourcePostId: String = "",
+    val platform: String = "",
+    val recipeTitle: String = "",
+    val savedAt: Long = System.currentTimeMillis()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("origin", origin); put("sourceUrl", sourceUrl); put("sourcePostId", sourcePostId)
+        put("platform", platform); put("recipeTitle", recipeTitle); put("savedAt", savedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = MediaSource(
+            origin = o.optString("origin"),
+            sourceUrl = o.optString("sourceUrl"),
+            sourcePostId = o.optString("sourcePostId"),
+            platform = o.optString("platform"),
+            recipeTitle = o.optString("recipeTitle"),
+            savedAt = o.optLong("savedAt", 0L)
+        )
+    }
 }
 
 /** Media copied while a recipe is being extracted, before the recipe has an id. */
@@ -81,7 +111,7 @@ class RecipeMediaStore(private val context: Context) {
     }
 
     /** Attaches staged media to a recipe. A new video replaces the old one and its stills. */
-    suspend fun commit(staged: StagedMedia, recipeId: Long): RecipeMedia = withContext(Dispatchers.IO) {
+    suspend fun commit(staged: StagedMedia, recipeId: Long, source: MediaSource? = null): RecipeMedia = withContext(Dispatchers.IO) {
         val target = recipeDir(recipeId).apply { mkdirs() }
         val newVideo = staged.dir.listFiles()?.firstOrNull { it.name.startsWith(VIDEO_NAME) }
         val newFrames = File(staged.dir, FRAMES)
@@ -95,8 +125,24 @@ class RecipeMediaStore(private val context: Context) {
             move(img, File(File(target, IMAGES).apply { mkdirs() }, img.name))
         }
         staged.dir.deleteRecursively()
+        if (source != null && (newVideo != null || newFrames.exists() || readSource(target) == null)) writeSource(target, source)
         loadNow(recipeId)
     }
+
+    /** Records where the media of a recipe came from (kept if it is already known). */
+    suspend fun ensureSource(recipeId: Long, source: MediaSource) = withContext(Dispatchers.IO) {
+        val dir = recipeDir(recipeId)
+        if (dir.exists() && dir.walkTopDown().any { it.isFile } && readSource(dir) == null) writeSource(dir, source)
+    }
+
+    private fun writeSource(dir: File, source: MediaSource) {
+        runCatching { File(dir, SOURCE_FILE).writeText(source.toJson().toString()) }
+    }
+
+    private fun readSource(dir: File): MediaSource? = runCatching {
+        val f = File(dir, SOURCE_FILE)
+        if (f.isFile) MediaSource.fromJson(JSONObject(f.readText())) else null
+    }.getOrNull()
 
     fun discard(staged: StagedMedia?) {
         staged?.dir?.deleteRecursively()
@@ -107,30 +153,34 @@ class RecipeMediaStore(private val context: Context) {
     private fun loadNow(recipeId: Long): RecipeMedia {
         val dir = recipeDir(recipeId)
         if (!dir.exists()) return RecipeMedia()
-        val video = dir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith(VIDEO_NAME) }
+        // Any playable clip in the folder counts, whatever it was named.
+        val video = findVideo(dir)
         val frames = File(dir, FRAMES).listFiles().orEmpty()
-            .filter { it.isFile && it.name.endsWith(".jpg") }
-            .mapNotNull { f ->
-                val parts = f.nameWithoutExtension.split('_')
-                val time = parts.getOrNull(2)?.toLongOrNull() ?: return@mapNotNull null
+            .filter { it.isFile && it.length() > 0 && IMAGE_EXT.any { e -> it.name.lowercase().endsWith(e) } }
+            .mapIndexed { i, f ->
+                val time = f.nameWithoutExtension.split('_').getOrNull(2)?.toLongOrNull() ?: (i * 1000L)
                 ReferenceFrame(f, time)
             }
             .sortedBy { it.timeMs }
         val images = File(dir, IMAGES).listFiles().orEmpty()
-            .filter { it.isFile && it.name.endsWith(".jpg") }
+            .filter { it.isFile && it.length() > 0 && IMAGE_EXT.any { e -> it.name.lowercase().endsWith(e) } }
             .sortedBy { it.name.split('_').getOrNull(2)?.substringBefore('.')?.toLongOrNull() ?: 0L }
         return RecipeMedia(
             video = video,
             videoDurationMs = video?.let { VideoFrames.durationMs(it) } ?: 0L,
             frames = frames,
-            images = images
+            images = images,
+            source = readSource(dir)
         )
     }
 
+    private fun findVideo(dir: File): File? = dir.listFiles()
+        ?.filter { it.isFile && it.length() > 0 && !it.name.endsWith(".part") }
+        ?.firstOrNull { it.name.startsWith(VIDEO_NAME) || VIDEO_EXT.any { e -> it.name.lowercase().endsWith(e) } }
+
     /** A frame of the saved video at any moment, for picking the dish photo by hand. */
     suspend fun frameAt(recipeId: Long, timeMs: Long, maxSide: Int = 960): Bitmap? = withContext(Dispatchers.IO) {
-        val video = recipeDir(recipeId).listFiles()?.firstOrNull { it.name.startsWith(VIDEO_NAME) }
-            ?: return@withContext null
+        val video = findVideo(recipeDir(recipeId)) ?: return@withContext null
         VideoFrames.frameAt(video, timeMs, maxSide)
     }
 
@@ -160,13 +210,59 @@ class RecipeMediaStore(private val context: Context) {
         move(from, to)
     }
 
-    /** Removes media of recipes that no longer exist (deleted, or replaced by a backup restore). */
+    /**
+     * Media of recipes that no longer exist is set aside for a while instead of deleted at once:
+     * a backup restore gives recipes new ids, and their clips are linked back by source or title.
+     */
     suspend fun pruneExcept(recipeIds: Set<Long>) = withContext(Dispatchers.IO) {
         root.listFiles()?.forEach { dir ->
             val id = dir.name.toLongOrNull() ?: return@forEach
-            if (id !in recipeIds) dir.deleteRecursively()
+            if (id !in recipeIds) {
+                if (readSource(dir) != null && dir.walkTopDown().any { it.isFile }) {
+                    move(dir, File(orphans, "${id}_${System.currentTimeMillis()}"))
+                } else {
+                    dir.deleteRecursively()
+                }
+            }
+        }
+        // Set-aside media is kept for 30 days and at most ~600 MB.
+        val cutoff = System.currentTimeMillis() - ORPHAN_DAYS * 24 * 60 * 60 * 1000L
+        var total = 0L
+        orphans.listFiles().orEmpty().sortedByDescending { it.lastModified() }.forEach { dir ->
+            val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            total += size
+            if (dir.lastModified() < cutoff || total > ORPHAN_MAX_BYTES) dir.deleteRecursively()
         }
     }
+
+    private val orphans: File get() = File(root, ".orphans").apply { mkdirs() }
+
+    /**
+     * Looks for this recipe's clip among media set aside from deleted or restored recipes and
+     * links it back. Matches the source link, the post id, or the exact title. Returns true if found.
+     */
+    suspend fun recoverFromOrphans(recipeId: Long, sourceUrl: String, sourcePostId: String, title: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val target = recipeDir(recipeId)
+            if (findVideo(target) != null) return@withContext false
+            val match = orphans.listFiles().orEmpty().firstOrNull { dir ->
+                val src = readSource(dir) ?: return@firstOrNull false
+                (sourceUrl.isNotBlank() && src.sourceUrl == sourceUrl) ||
+                    (sourcePostId.isNotBlank() && src.sourcePostId == sourcePostId) ||
+                    (title.isNotBlank() && src.recipeTitle.trim() == title.trim())
+            } ?: return@withContext false
+            if (!target.exists() || target.walkTopDown().none { it.isFile }) {
+                target.deleteRecursively()
+                move(match, target)
+            } else {
+                // Keep the recipe's own photos; bring the clip and its stills.
+                findVideo(match)?.let { move(it, File(target, it.name)) }
+                File(match, FRAMES).takeIf { it.exists() }?.let { move(it, File(target, FRAMES)) }
+                File(match, SOURCE_FILE).takeIf { it.exists() }?.let { move(it, File(target, SOURCE_FILE)) }
+                match.deleteRecursively()
+            }
+            true
+        }
 
     /** Removes staging folders left behind by an interrupted extraction. */
     fun cleanStaleStaging() {
@@ -258,12 +354,15 @@ class RecipeMediaStore(private val context: Context) {
         private const val VIDEO_NAME = "video"
         private const val FRAMES = "frames"
         private const val IMAGES = "images"
+        private const val SOURCE_FILE = "source.json"
+        private const val ORPHAN_DAYS = 30L
+        private const val ORPHAN_MAX_BYTES = 600L * 1024 * 1024
         private const val FRAME_COUNT = 12
         private const val FRAME_SIDE = 720
         private const val IMAGE_SIDE = 1280
         /** Longer clips are not copied; their stills are still kept. */
         private const val MAX_VIDEO_BYTES = 200L * 1024 * 1024
         private val VIDEO_EXT = listOf(".mp4", ".mov", ".mkv", ".webm", ".3gp", ".m4v")
-        private val IMAGE_EXT = listOf(".jpg", ".jpeg", ".png", ".webp", ".heic")
+        private val IMAGE_EXT = listOf(".jpg", ".jpeg", ".png", ".webp")
     }
 }

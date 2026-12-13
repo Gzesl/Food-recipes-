@@ -109,6 +109,10 @@ import org.json.JSONArray
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.PlayCircle
@@ -162,7 +166,10 @@ fun RecipeDetailScreen(
     timers: List<CookingTimer> = emptyList(),
     timerClock: Long = 0L,
     onStartTimer: (key: String, label: String, seconds: Int) -> Unit = { _, _, _ -> },
-    onCancelTimer: (String) -> Unit = {}
+    onCancelTimer: (String) -> Unit = {},
+    onRecheckMedia: (Long) -> Unit = {},
+    onCompleteRecipe: (Long) -> Unit = {},
+    completionWorking: Boolean = false
 ) {
     BackHandler { onBack() }
 
@@ -330,6 +337,7 @@ fun RecipeDetailScreen(
                     baseServings
                 )
             }
+            val completedSteps = remember(recipe.completedStepsJson) { parseStepsJson(recipe.completedStepsJson).toSet() }
             val hasSource = recipe.extractedVisualText.isNotBlank() || media.video != null || media.hasStills
             val verified = recipe.isVerified
             val hasPhoto = recipe.thumbnailUri.isNotBlank() &&
@@ -534,27 +542,31 @@ fun RecipeDetailScreen(
                                 }
                             }
 
-                            if (recipe.sourceUrl.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(recipe.sourceUrl))
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("open_source_url_button")
-                                ) {
-                                    Icon(
-                                        Icons.Default.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("فتح الفيديو / المصدر الأصلي")
-                                }
-                            }
                         }
+                    }
+                }
+
+                // Where the recipe and its clip came from, and a re-check for saved clips
+                item {
+                    SourceCard(
+                        platform = recipe.sourcePlatform,
+                        sourceUrl = recipe.sourceUrl,
+                        media = media,
+                        onOpenUrl = {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(recipe.sourceUrl))) }
+                        },
+                        onRecheck = { onRecheckMedia(recipe.id) }
+                    )
+                }
+
+                // No clip to follow: offer to complete the recipe from what is saved
+                if (media.video == null) {
+                    item {
+                        CompletionCard(
+                            working = completionWorking,
+                            alreadyCompleted = completedSteps.isNotEmpty(),
+                            onClick = { onCompleteRecipe(recipe.id) }
+                        )
                     }
                 }
 
@@ -635,6 +647,10 @@ fun RecipeDetailScreen(
                 // Quality check and "تمت المراجعة"
                 item {
                     ReviewCard(
+                        completedCount = steps.count { it in completedSteps },
+                        canRegenerate = media.video != null,
+                        completionWorking = completionWorking,
+                        onRegenerate = { onCompleteRecipe(recipe.id) },
                         report = quality,
                         verified = verified,
                         hasSource = hasSource,
@@ -770,6 +786,13 @@ fun RecipeDetailScreen(
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(text = step, style = MaterialTheme.typography.bodyLarge)
+                                if (!verified && step in completedSteps) {
+                                    Text(
+                                        text = "• خطوة مُكمّلة تلقائياً، راجعها",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = WarningAmber
+                                    )
+                                }
                                 val durations = remember(step) { StepTimers.find(step) }
                                 StepTimerChips(
                                     durations = durations,
@@ -1185,6 +1208,10 @@ internal fun ServingsStepper(servings: Int, baseServings: Int, onChange: (Int) -
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewCard(
+    completedCount: Int,
+    canRegenerate: Boolean,
+    completionWorking: Boolean,
+    onRegenerate: () -> Unit,
     report: RecipeQualityCheck.Report,
     verified: Boolean,
     hasSource: Boolean,
@@ -1243,6 +1270,20 @@ private fun ReviewCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+                if (completedCount > 0) {
+                    Text(
+                        text = "خطوات مُكمّلة تلقائياً: $completedCount (معلّمة تحت كل خطوة)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (canRegenerate) {
+                    TextButton(onClick = onRegenerate, enabled = !completionWorking) {
+                        Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (completionWorking) "جاري التحسين…" else "إعادة توليد وتكميل الوصفة")
+                    }
                 }
                 if (hasSource) {
                     OutlinedButton(onClick = onCompare) {
@@ -1354,4 +1395,176 @@ private fun SourceCompareSheet(
             }
         }
     }
+}
+
+/** Platform, saved link and what is kept on the phone, with a re-check for saved clips. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourceCard(
+    platform: String,
+    sourceUrl: String,
+    media: RecipeMedia,
+    onOpenUrl: () -> Unit,
+    onRecheck: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.testTag("source_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("مصدر الوصفة والمقطع", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(
+                text = "المنصة: ${platform.ifBlank { "غير محددة" }}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (sourceUrl.isNotBlank()) {
+                SelectionContainer {
+                    Text(
+                        text = sourceUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 2
+                    )
+                }
+            }
+            val local = when {
+                media.video != null -> buildString {
+                    append("مقطع محفوظ على الجهاز")
+                    if (media.videoDurationMs > 0) append(" • ").append(com.example.ui.components.formatClock(media.videoDurationMs))
+                    append(" • ").append(String.format(java.util.Locale.US, "%.1f ميجابايت", media.videoSizeBytes / (1024.0 * 1024.0)))
+                    media.source?.let { src ->
+                        append("\nالمصدر: ").append(src.origin)
+                        if (src.savedAt > 0) {
+                            append(" • ").append(
+                                java.text.SimpleDateFormat("d/M/yyyy", java.util.Locale.US).format(java.util.Date(src.savedAt))
+                            )
+                        }
+                    }
+                }
+                media.hasStills -> "لقطات محفوظة على الجهاز (${media.frames.size + media.images.size})، بلا مقطع"
+                else -> "لا يوجد مقطع أو لقطات محفوظة لهذه الوصفة على الجهاز"
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(
+                    Icons.Default.VideoLibrary,
+                    contentDescription = null,
+                    tint = if (media.video != null) HalalBadgeGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(local, style = MaterialTheme.typography.bodySmall)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (sourceUrl.isNotBlank()) {
+                    OutlinedButton(onClick = onOpenUrl, modifier = Modifier.testTag("open_source_url_button")) {
+                        Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("فتح المصدر الأصلي")
+                    }
+                }
+                TextButton(onClick = onRecheck, modifier = Modifier.testTag("recheck_media_button")) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("إعادة فحص المقاطع المحفوظة")
+                }
+            }
+        }
+    }
+}
+
+/** Prominent on recipes without a clip: fills in missing ingredients and steps from what is saved. */
+@Composable
+private fun CompletionCard(working: Boolean, alreadyCompleted: Boolean, onClick: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("completion_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.AutoFixHigh, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(
+                    "لا يوجد مقطع لهذه الوصفة",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            Text(
+                "يكمّل التطبيق المكونات والخطوات الناقصة ويرتب الخطوات من الاسم والمكونات والخطوات المحفوظة. تُعرض الإضافات قبل الحفظ، وتبقى معلّمة حتى تراجعها.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Button(
+                onClick = onClick,
+                enabled = !working,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("complete_recipe_button")
+            ) {
+                if (working) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("جاري تحسين الوصفة…")
+                } else {
+                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (alreadyCompleted) "إعادة توليد وتكميل الوصفة" else "تحسين وتكميل الوصفة")
+                }
+            }
+        }
+    }
+}
+
+
+/** Shows what "تحسين وتكميل الوصفة" would add before anything is saved. */
+@Composable
+fun CompletionPreviewDialog(
+    preview: com.example.ui.CompletionUiState.Preview,
+    onApply: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("الوصفة بعد التحسين والتكميل") },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (preview.result.changesAr.isNotBlank()) {
+                    item { Text(preview.result.changesAr, style = MaterialTheme.typography.bodyMedium) }
+                }
+                item {
+                    Text(
+                        if (preview.addedIngredients.isEmpty()) "لا مكونات جديدة"
+                        else "مكونات مضافة (تقديرية): ${preview.addedIngredients.joinToString("، ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WarningAmber
+                    )
+                }
+                item {
+                    Text(
+                        "عدد الخطوات: ${preview.result.steps.size}، منها ${preview.addedSteps} مضافة أو مُعادة الصياغة",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                itemsIndexed(preview.result.steps) { i, (text, added) ->
+                    Text(
+                        "${i + 1}. $text" + if (added) "  (مُكمّلة)" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (added) WarningAmber else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                item {
+                    Text(
+                        "المكونات الحالية والصورة والمقطع والسجل تبقى كما هي. راجع الإضافات ثم فعّل «تمت المراجعة».",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onApply, modifier = Modifier.testTag("apply_completion_button")) { Text("حفظ التحسينات") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
 }
