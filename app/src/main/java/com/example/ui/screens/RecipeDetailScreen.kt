@@ -106,16 +106,39 @@ import com.example.ui.theme.HalalBadgeGreen
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.WarningAmberBg
 import org.json.JSONArray
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import coil.compose.AsyncImage
+import androidx.compose.ui.layout.ContentScale
+import com.example.domain.NutritionEstimator
+import com.example.domain.RecipeQualityCheck
+import com.example.domain.ServingScaler
+import com.example.domain.StepTimers
+import com.example.ui.CookingTimer
+import com.example.ui.components.StepTimerChips
+import com.example.ui.components.rememberWithNotificationPermission
+import kotlin.math.abs
+import kotlin.math.max
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RecipeDetailScreen(
     detail: RecipeDisplayModel?,
     onBack: () -> Unit,
-    onAddMissingToShopping: (RecipeDisplayModel) -> Unit,
+    onAddMissingToShopping: (RecipeDisplayModel, Double) -> Unit,
     onAddSingleIngredientToShopping: (RecipeIngredientEntity, Double, String) -> Unit,
     onUpdateIngredient: (RecipeIngredientEntity, String, Double, String) -> Unit,
-    onMarkAsCooked: (Long) -> Unit,
+    onMarkAsCooked: (Long, Double) -> Unit,
     onDeleteRecipe: (Long) -> Unit,
     isSavedToMine: Boolean = false,
     onSaveSuggestion: (Long) -> Unit = {},
@@ -130,9 +153,25 @@ fun RecipeDetailScreen(
     onUsePhotoFromVideo: (Long, Long) -> Unit = { _, _ -> },
     loadVideoFrame: suspend (Long, Long) -> Bitmap? = { _, _ -> null },
     onDeleteVideo: (Long) -> Unit = {},
-    onDeleteImage: (Long, File) -> Unit = { _, _ -> }
+    onDeleteImage: (Long, File) -> Unit = { _, _ -> },
+    servings: Int? = null,
+    onServingsChange: (Int) -> Unit = {},
+    onSetVerified: (Long, Boolean) -> Unit = { _, _ -> },
+    onStartCooking: (Long) -> Unit = {},
+    onAddToPlan: (Long) -> Unit = {},
+    timers: List<CookingTimer> = emptyList(),
+    timerClock: Long = 0L,
+    onStartTimer: (key: String, label: String, seconds: Int) -> Unit = { _, _, _ -> },
+    onCancelTimer: (String) -> Unit = {}
 ) {
     BackHandler { onBack() }
+
+    val baseServings = detail?.data?.recipe?.servings?.takeIf { it > 0 } ?: 2
+    val currentServings = servings ?: baseServings
+    val factor = ServingScaler.factor(baseServings, currentServings)
+    val withNotifications = rememberWithNotificationPermission()
+    var showSourceSheet by remember { mutableStateOf(false) }
+    var prefillIngredientName by remember { mutableStateOf("") }
 
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia()
@@ -157,7 +196,6 @@ fun RecipeDetailScreen(
     val context = LocalContext.current
     var editingIngredient by remember { mutableStateOf<RecipeIngredientEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showVisualText by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Scaffold(
@@ -184,6 +222,12 @@ fun RecipeDetailScreen(
                     actions = {
                         if (detail != null) {
                             IconButton(
+                                onClick = { onAddToPlan(detail.data.recipe.id) },
+                                modifier = Modifier.testTag("detail_add_to_plan_button")
+                            ) {
+                                Icon(Icons.Default.CalendarMonth, contentDescription = "إضافة إلى جدول الوجبات")
+                            }
+                            IconButton(
                                 onClick = { showDeleteConfirm = true },
                                 modifier = Modifier.testTag("detail_delete_button")
                             ) {
@@ -204,47 +248,50 @@ fun RecipeDetailScreen(
                         shadowElevation = 8.dp,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        val missingNow = detail.pantryMatch.ingredientMatches.count { scaledNeed(it, factor) > 0.0 }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
                                 .navigationBarsPadding(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (detail.pantryMatch.missingCount > 0 || detail.pantryMatch.partialCount > 0) {
-                                OutlinedButton(
-                                    onClick = { onAddMissingToShopping(detail) },
+                            Button(
+                                onClick = { onStartCooking(detail.data.recipe.id) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("start_cooking_button")
+                            ) {
+                                Icon(Icons.Default.PlayCircle, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("بدء الطبخ", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (missingNow > 0) {
+                                    OutlinedButton(
+                                        onClick = { onAddMissingToShopping(detail, factor) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp)
+                                            .testTag("add_missing_shopping_button")
+                                    ) {
+                                        Icon(Icons.Default.ShoppingCartCheckout, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("إضافة النواقص ($missingNow)", maxLines = 1)
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { onMarkAsCooked(detail.data.recipe.id, factor) },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("add_missing_shopping_button")
+                                        .height(46.dp)
+                                        .testTag("mark_cooked_button")
                                 ) {
-                                    Icon(
-                                        Icons.Default.ShoppingCartCheckout,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Icon(Icons.Default.Restaurant, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        "إضافة النواقص (${detail.pantryMatch.missingCount + detail.pantryMatch.partialCount})",
-                                        maxLines = 1
-                                    )
+                                    Text("تم الطبخ", maxLines = 1)
                                 }
-                            }
-                            Button(
-                                onClick = { onMarkAsCooked(detail.data.recipe.id) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
-                                    .testTag("mark_cooked_button")
-                            ) {
-                                Icon(
-                                    Icons.Default.Restaurant,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("تم الطبخ", maxLines = 1)
                             }
                         }
                     }
@@ -270,6 +317,21 @@ fun RecipeDetailScreen(
             val steps = remember(recipe.stepsJson) {
                 parseStepsJson(recipe.stepsJson)
             }
+            val quality = remember(detail.data.ingredients, steps) {
+                RecipeQualityCheck.check(
+                    detail.data.ingredients.sortedBy { it.sortOrder }.map { RecipeQualityCheck.Ingredient(it.nameAr, it.isEstimated) },
+                    steps
+                )
+            }
+            val unusedNames = remember(quality) { quality.unusedInSteps.toSet() }
+            val nutrition = remember(detail.data.ingredients, baseServings) {
+                NutritionEstimator.estimate(
+                    detail.data.ingredients.map { NutritionEstimator.Item(it.nameAr, it.quantity, it.unit) },
+                    baseServings
+                )
+            }
+            val hasSource = recipe.extractedVisualText.isNotBlank() || media.video != null || media.hasStills
+            val verified = recipe.isVerified
             val hasPhoto = recipe.thumbnailUri.isNotBlank() &&
                 !com.example.data.media.RecipeImageStore.isNoPhoto(recipe.thumbnailUri)
 
@@ -397,8 +459,20 @@ fun RecipeDetailScreen(
                                 if (recipe.sourceLanguage.isNotBlank()) {
                                     PlatformPill("اللغة الأصلية: ${recipe.sourceLanguage}")
                                 }
-                                if (recipe.hasEstimatedQuantities) {
+                                if (recipe.hasEstimatedQuantities && !verified) {
                                     EstimatedWarningPill()
+                                }
+                                if (verified) {
+                                    Surface(color = HalalBadgeBg, shape = RoundedCornerShape(50)) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = HalalBadgeGreen, modifier = Modifier.size(14.dp))
+                                            Text("تمت المراجعة", style = MaterialTheme.typography.labelSmall, color = HalalBadgeGreen)
+                                        }
+                                    }
                                 }
                             }
 
@@ -429,19 +503,33 @@ fun RecipeDetailScreen(
                                         style = MaterialTheme.typography.labelMedium
                                     )
                                 }
+                            }
+
+                            ServingsStepper(
+                                servings = currentServings,
+                                baseServings = baseServings,
+                                onChange = onServingsChange
+                            )
+
+                            if (nutrition != null) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Icon(
-                                        Icons.Default.People,
+                                        Icons.Default.LocalFireDepartment,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.secondary,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "${recipe.servings} حصص",
+                                        text = "≈ ${nutrition.caloriesPerServing} سعرة • ${nutrition.proteinPerServing} جم بروتين للحصة",
                                         style = MaterialTheme.typography.labelMedium
+                                    )
+                                    Text(
+                                        text = "(تقديري)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -544,75 +632,19 @@ fun RecipeDetailScreen(
                     }
                 }
 
-                // Estimated quantities advisory
-                if (recipe.hasEstimatedQuantities) {
-                    item {
-                        Surface(
-                            color = WarningAmberBg,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.WarningAmber, contentDescription = null, tint = WarningAmber)
-                                Text(
-                                    text = "بعض المقادير تقديرية لعدم وجود أرقام صريحة في الفيديو. يمكنك الضغط على أي مكون لتعديل مقداره.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = WarningAmber
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // What was heard (audio transcript) and read (on-screen text), for verification
-                if (recipe.extractedVisualText.isNotBlank()) {
-                    item {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "النصوص المقروءة من الفيديو والشاشة",
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                    IconButton(onClick = { showVisualText = !showVisualText }) {
-                                        Icon(
-                                            imageVector = if (showVisualText) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                            contentDescription = "عرض النص"
-                                        )
-                                    }
-                                }
-                                if (!showVisualText) {
-                                    Text(
-                                        text = "اضغط لعرض ما سُمع وقُرئ من الفيديو والتحقق من المكونات",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                AnimatedVisibility(visible = showVisualText) {
-                                    SelectionContainer {
-                                        Text(
-                                            text = recipe.extractedVisualText,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(top = 6.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Quality check and "تمت المراجعة"
+                item {
+                    ReviewCard(
+                        report = quality,
+                        verified = verified,
+                        hasSource = hasSource,
+                        onCompare = { showSourceSheet = true },
+                        onAddMissing = { name ->
+                            prefillIngredientName = name
+                            addingIngredient = true
+                        },
+                        onToggleVerified = { onSetVerified(recipe.id, it) }
+                    )
                 }
 
                 // Ingredients with pantry matching
@@ -629,6 +661,13 @@ fun RecipeDetailScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (hasSource) {
+                                TextButton(onClick = { showSourceSheet = true }) {
+                                    Icon(Icons.Default.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("مقارنة بالمصدر", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
                             Text(
                                 text = "${match.availableCount} من ${match.totalCount} متوفر",
                                 style = MaterialTheme.typography.labelMedium,
@@ -655,11 +694,14 @@ fun RecipeDetailScreen(
                 itemsIndexed(detail.pantryMatch.ingredientMatches, key = { _, m -> m.ingredient.id }) { _, match ->
                     IngredientMatchRow(
                         match = match,
+                        factor = factor,
+                        verified = verified,
+                        notInSteps = !verified && match.ingredient.nameAr in unusedNames,
                         onEdit = { editingIngredient = match.ingredient },
                         onAddToShopping = {
                             onAddSingleIngredientToShopping(
                                 match.ingredient,
-                                match.missingQuantityInIngredientUnit,
+                                ServingScaler.friendlyRound(scaledNeed(match, factor), match.ingredient.unit),
                                 recipe.titleAr
                             )
                         }
@@ -668,7 +710,10 @@ fun RecipeDetailScreen(
 
                 item {
                     TextButton(
-                        onClick = { addingIngredient = true },
+                        onClick = {
+                            prefillIngredientName = ""
+                            addingIngredient = true
+                        },
                         modifier = Modifier.testTag("add_ingredient_button")
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -680,11 +725,21 @@ fun RecipeDetailScreen(
                 // Steps Section
                 item {
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "خطوات التحضير",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "خطوات التحضير",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (hasSource) {
+                            TextButton(onClick = { showSourceSheet = true }) {
+                                Icon(Icons.Default.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("مقارنة بالمصدر", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
                 }
 
                 itemsIndexed(steps) { index, step ->
@@ -713,16 +768,46 @@ fun RecipeDetailScreen(
                                     )
                                 }
                             }
-                            Text(
-                                text = step,
-                                style = MaterialTheme.typography.bodyLarge,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(text = step, style = MaterialTheme.typography.bodyLarge)
+                                val durations = remember(step) { StepTimers.find(step) }
+                                StepTimerChips(
+                                    durations = durations,
+                                    timerFor = { d -> timers.firstOrNull { it.id == "${recipe.id}:$index:${d.seconds}" } },
+                                    now = timerClock,
+                                    onStart = { d -> withNotifications { onStartTimer("$index:${d.seconds}", "الخطوة ${index + 1} (${StepTimers.shortLabel(d.seconds)})", d.seconds) } },
+                                    onCancel = { onCancelTimer(it.id) }
+                                )
+                                val missingHere = quality.missingByStep[index]
+                                if (!verified && !missingHere.isNullOrEmpty()) {
+                                    Text(
+                                        text = "تذكر هذه الخطوة ${missingHere.joinToString("، ")} وهي غير موجودة في المكونات",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = WarningAmber
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSourceSheet && detail != null) {
+        SourceCompareSheet(
+            text = detail.data.recipe.extractedVisualText,
+            media = media,
+            onDismiss = { showSourceSheet = false },
+            onOpenStill = { index ->
+                showSourceSheet = false
+                viewerIndex = index
+            },
+            onPlayVideo = {
+                showSourceSheet = false
+                showVideo = true
+            }
+        )
     }
 
     editingIngredient?.let { ing ->
@@ -746,7 +831,7 @@ fun RecipeDetailScreen(
     if (addingIngredient && detail != null) {
         EditIngredientDialog(
             title = "إضافة مكون",
-            initialName = "",
+            initialName = prefillIngredientName,
             initialQuantity = "1",
             initialUnit = "حبة",
             onDismiss = { addingIngredient = false },
@@ -840,21 +925,26 @@ fun RecipeDetailScreen(
 @Composable
 private fun IngredientMatchRow(
     match: IngredientStockMatch,
+    factor: Double,
+    verified: Boolean,
+    notInSteps: Boolean,
     onEdit: () -> Unit,
     onAddToShopping: () -> Unit
 ) {
     val ing = match.ingredient
-    val (statusText, statusColor) = when (match.level) {
-        StockMatchLevel.AVAILABLE -> "متوفر" to HalalBadgeGreen
-        StockMatchLevel.PARTIAL ->
-            "ينقص ${IngredientNormalizer.formatQuantity(match.missingQuantityInIngredientUnit)} ${ing.unit}" to WarningAmber
-        StockMatchLevel.MISSING -> "غير متوفر" to DangerRed
+    val shownQty = ServingScaler.scale(ing.quantity, factor, ing.unit)
+    val need = scaledNeed(match, factor)
+    val (statusText, statusColor) = when {
+        need <= 0.0 -> "متوفر" to HalalBadgeGreen
+        match.level == StockMatchLevel.MISSING -> "غير متوفر" to DangerRed
+        else -> "ينقص ${ServingScaler.format(ServingScaler.friendlyRound(need, ing.unit))} ${ing.unit}" to WarningAmber
     }
+    val flagged = !verified && (ing.isEstimated || notInSteps)
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(1.dp, if (flagged) WarningAmber.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onEdit)
@@ -887,9 +977,16 @@ private fun IngredientMatchRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = statusColor
                     )
-                    if (ing.isEstimated) {
+                    if (ing.isEstimated && !verified) {
                         Text(
                             text = "• مقدار تقديري",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WarningAmber
+                        )
+                    }
+                    if (notInSteps) {
+                        Text(
+                            text = "• غير مذكور في الخطوات",
                             style = MaterialTheme.typography.labelSmall,
                             color = WarningAmber
                         )
@@ -904,12 +1001,12 @@ private fun IngredientMatchRow(
                 }
             }
             Text(
-                text = "${IngredientNormalizer.formatQuantity(ing.quantity)} ${ing.unit}",
+                text = "${ServingScaler.format(shownQty)} ${ing.unit}",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
             )
-            if (match.level != StockMatchLevel.AVAILABLE) {
+            if (need > 0.0) {
                 IconButton(onClick = onAddToShopping) {
                     Icon(
                         Icons.Default.AddShoppingCart,
@@ -1010,7 +1107,7 @@ private fun EditIngredientDialog(
     )
 }
 
-private fun parseStepsJson(jsonStr: String): List<String> {
+internal fun parseStepsJson(jsonStr: String): List<String> {
     return try {
         val arr = JSONArray(jsonStr)
         (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
@@ -1032,5 +1129,229 @@ private fun parseSubstitutionsJson(jsonStr: String): List<HalalSubstitutionRecor
         }
     } catch (_: Exception) {
         emptyList()
+    }
+}
+
+/** What is still missing of one ingredient when the recipe is made at [factor] times its servings. */
+internal fun scaledNeed(m: IngredientStockMatch, factor: Double): Double {
+    val ing = m.ingredient
+    if (abs(factor - 1.0) < 1e-9) {
+        return if (m.level == StockMatchLevel.AVAILABLE) 0.0 else m.missingQuantityInIngredientUnit
+    }
+    if (m.level == StockMatchLevel.AVAILABLE && (ing.unit == "رشة" || ing.quantity <= 0.0)) return 0.0
+    val missing = max(0.0, ing.quantity * factor - m.availableQuantityInIngredientUnit)
+    return if (missing < 0.01) 0.0 else missing
+}
+
+/** `- / +` serving controls; every quantity on the page follows them. */
+@Composable
+internal fun ServingsStepper(servings: Int, baseServings: Int, onChange: (Int) -> Unit, large: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(Icons.Default.People, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
+        Text("الحصص", style = if (large) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelMedium)
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceVariant
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { onChange(servings - 1) },
+                    enabled = servings > 1,
+                    modifier = Modifier.size(if (large) 44.dp else 36.dp).testTag("servings_minus")
+                ) { Icon(Icons.Default.Remove, contentDescription = "إنقاص الحصص") }
+                Text(
+                    text = "$servings",
+                    style = if (large) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.widthIn(min = 28.dp).padding(horizontal = 4.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                IconButton(
+                    onClick = { onChange(servings + 1) },
+                    enabled = servings < 50,
+                    modifier = Modifier.size(if (large) 44.dp else 36.dp).testTag("servings_plus")
+                ) { Icon(Icons.Default.Add, contentDescription = "زيادة الحصص") }
+            }
+        }
+        if (servings != baseServings) {
+            TextButton(onClick = { onChange(baseServings) }) {
+                Text("الأصل $baseServings", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+/** Flags likely extraction mistakes and holds the "تمت المراجعة" switch. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReviewCard(
+    report: RecipeQualityCheck.Report,
+    verified: Boolean,
+    hasSource: Boolean,
+    onCompare: () -> Unit,
+    onAddMissing: (String) -> Unit,
+    onToggleVerified: (Boolean) -> Unit
+) {
+    Surface(
+        color = if (verified) HalalBadgeBg else if (report.isClean) MaterialTheme.colorScheme.surfaceVariant else WarningAmberBg,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("review_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!verified) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        if (report.isClean) Icons.Default.FactCheck else Icons.Default.WarningAmber,
+                        contentDescription = null,
+                        tint = if (report.isClean) MaterialTheme.colorScheme.primary else WarningAmber
+                    )
+                    Text(
+                        text = if (report.isClean) "فحص الجودة: لا تعارض بين المكونات والخطوات"
+                        else "فحص الجودة: ${report.issueCount} ملاحظة تستحق المراجعة",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (report.isClean) MaterialTheme.colorScheme.onSurface else WarningAmber
+                    )
+                }
+                if (report.estimated.isNotEmpty()) {
+                    Text(
+                        text = "مقادير تقديرية (لم تُذكر أرقامها صراحة): ${report.estimated.joinToString("، ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (report.missingFromList.isNotEmpty()) {
+                    Text(
+                        text = "مذكورة في الخطوات وغير موجودة في المكونات (اضغط للإضافة):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        report.missingFromList.forEach { name ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onAddMissing(name) },
+                                label = { Text(name) },
+                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            )
+                        }
+                    }
+                }
+                if (report.unusedInSteps.isNotEmpty()) {
+                    Text(
+                        text = "في المكونات ولا تذكرها الخطوات: ${report.unusedInSteps.joinToString("، ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (hasSource) {
+                    OutlinedButton(onClick = onCompare) {
+                        Icon(Icons.Default.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("مقارنة بالنص واللقطات من المصدر")
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "تمت المراجعة",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (verified) HalalBadgeGreen else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (verified) "راجعت المكونات والخطوات؛ أُخفيت التنبيهات التقديرية"
+                        else "فعّلها بعد التأكد من المكونات والخطوات لإخفاء التنبيهات",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = verified,
+                    onCheckedChange = onToggleVerified,
+                    colors = SwitchDefaults.colors(checkedTrackColor = HalalBadgeGreen),
+                    modifier = Modifier.testTag("verified_switch")
+                )
+            }
+        }
+    }
+}
+
+/** What was heard and read from the source, plus its stills and video, for checking the recipe. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SourceCompareSheet(
+    text: String,
+    media: RecipeMedia,
+    onDismiss: () -> Unit,
+    onOpenStill: (Int) -> Unit,
+    onPlayVideo: () -> Unit
+) {
+    val stills = remember(media) { media.stills() }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Text("المقارنة بالمصدر", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    "قارن المكونات والخطوات بما سُمع وقُرئ من المقطع ولقطاته",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (media.video != null) {
+                item {
+                    OutlinedButton(onClick = onPlayVideo) {
+                        Icon(Icons.Default.PlayCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("تشغيل المقطع المحفوظ")
+                    }
+                }
+            }
+            if (stills.isNotEmpty()) {
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        itemsIndexed(stills) { i, still ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                AsyncImage(
+                                    model = still.file,
+                                    contentDescription = still.label,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(width = 96.dp, height = 128.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenStill(i) }
+                                )
+                                Text(still.label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+            if (text.isNotBlank()) {
+                item {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
+                        SelectionContainer {
+                            Text(
+                                text = text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                item {
+                    Text(
+                        "لا يوجد نص محفوظ من المصدر لهذه الوصفة؛ استخدم اللقطات أو المقطع للمقارنة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
     }
 }

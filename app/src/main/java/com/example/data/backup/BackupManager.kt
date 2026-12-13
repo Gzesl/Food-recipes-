@@ -70,6 +70,7 @@ class BackupManager(
                         put("extractedVisualText", r.extractedVisualText)
                         put("cookedCount", r.cookedCount)
                         put("isFavorite", r.isFavorite)
+                        put("isVerified", r.isVerified)
                         put("createdAt", r.createdAt)
                         put("isSuggested", r.isSuggested)
                         put("dishNameEn", r.dishNameEn)
@@ -166,7 +167,8 @@ class BackupManager(
                 isFavorite = obj.optBoolean("isFavorite", false),
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                 isSuggested = obj.optBoolean("isSuggested", false),
-                dishNameEn = obj.optString("dishNameEn", "")
+                dishNameEn = obj.optString("dishNameEn", ""),
+                isVerified = obj.optBoolean("isVerified", false)
             )
             val ingArr = obj.optJSONArray("ingredients") ?: JSONArray()
             val ingredients = mutableListOf<RecipeIngredientEntity>()

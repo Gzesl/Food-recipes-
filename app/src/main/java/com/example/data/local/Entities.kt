@@ -44,7 +44,9 @@ data class RecipeEntity(
     /** True for recipes the app suggested ("وصفات مقترحة"); false for the user's own ("وصفاتي"). */
     @ColumnInfo(defaultValue = "0") val isSuggested: Boolean = false,
     /** Well-known English dish name, used to look up a dish photo. */
-    @ColumnInfo(defaultValue = "''") val dishNameEn: String = ""
+    @ColumnInfo(defaultValue = "''") val dishNameEn: String = "",
+    /** The user checked the ingredients and steps against the source ("تمت المراجعة"). */
+    @ColumnInfo(defaultValue = "0") val isVerified: Boolean = false
 )
 
 @Entity(
@@ -122,3 +124,40 @@ data class HalalSubstitutionRecord(
     val halalReplacement: String,
     val reasonAr: String
 )
+
+/** A recipe scheduled in the weekly meal planner ("جدول الوجبات"). */
+@Entity(
+    tableName = "meal_plan",
+    foreignKeys = [
+        ForeignKey(
+            entity = RecipeEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["recipeId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["recipeId"]), Index(value = ["epochDay"])]
+)
+data class MealPlanEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** Days since 1970-01-01 (LocalDate.toEpochDay). */
+    val epochDay: Long,
+    /** One of [MealSlot]. */
+    val slot: String,
+    val recipeId: Long,
+    val servings: Int = 2,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class MealPlanWithRecipe(
+    @Embedded val entry: MealPlanEntity,
+    @Relation(entity = RecipeEntity::class, parentColumn = "recipeId", entityColumn = "id")
+    val recipe: RecipeWithIngredients?
+)
+
+object MealSlot {
+    const val BREAKFAST = "فطور"
+    const val LUNCH = "غداء"
+    const val DINNER = "عشاء"
+    val ALL = listOf(BREAKFAST, LUNCH, DINNER)
+}

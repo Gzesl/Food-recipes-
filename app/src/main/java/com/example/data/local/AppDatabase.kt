@@ -12,15 +12,17 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RecipeEntity::class,
         RecipeIngredientEntity::class,
         PantryItemEntity::class,
-        ShoppingItemEntity::class
+        ShoppingItemEntity::class,
+        MealPlanEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun recipeDao(): RecipeDao
     abstract fun pantryDao(): PantryDao
     abstract fun shoppingDao(): ShoppingDao
+    abstract fun mealPlanDao(): MealPlanDao
 
     companion object {
         /** Adds the suggested-recipes flag and dish name; keeps all saved data. */
@@ -28,6 +30,22 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE recipes ADD COLUMN isSuggested INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE recipes ADD COLUMN dishNameEn TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /** Adds the "reviewed" flag and the weekly meal planner; keeps all saved data. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE recipes ADD COLUMN isVerified INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `meal_plan` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`epochDay` INTEGER NOT NULL, `slot` TEXT NOT NULL, `recipeId` INTEGER NOT NULL, " +
+                        "`servings` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`recipeId`) REFERENCES `recipes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_meal_plan_recipeId` ON `meal_plan` (`recipeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_meal_plan_epochDay` ON `meal_plan` (`epochDay`)")
             }
         }
 
@@ -41,7 +59,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "wasfati_halal.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

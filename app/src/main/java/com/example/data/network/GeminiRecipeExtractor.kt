@@ -7,6 +7,7 @@ import com.example.data.media.MediaAttachment
 import com.example.data.preferences.AppSettings
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
+import com.example.domain.RecipeQualityCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -97,7 +98,7 @@ class GeminiRecipeExtractor(
 
         val systemInstruction = buildSystemPrompt()
         val userPrompt = """
-استخرج وصفة الطبخ الموجودة في هذا المحتوى تحديداً (قد يكون بأي لغة) واكتبها بالعربية، ملتزماً بالمكونات والمقادير والخطوات المذكورة فيه فقط:
+استخرج وصفة الطبخ الموجودة في هذا المحتوى تحديداً (قد يكون بأي لغة) واكتبها بالعربية، ملتزماً بالمكونات والمقادير والخطوات المذكورة فيه فقط. شاهد المقطع كاملاً واذكر كل مكون في كل مرحلة (الحشوة، التغليف، القلي، الصلصة، الطبق الجانبي، التزيين) وخطوات مفصلة لكل مرحلة:
 
 $combinedText
         """.trimIndent()
@@ -784,6 +785,29 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
             cleanSteps.add(sanitizedStep)
         }
 
+        // Safety net: an ingredient a step clearly uses but the list forgot is added as estimated,
+        // so the list never collapses to a few items. The quality check on the recipe page shows it.
+        val forgotten = RecipeQualityCheck.check(
+            ingredients.map { RecipeQualityCheck.Ingredient(it.nameAr, it.isEstimated) },
+            cleanSteps
+        ).missingFromList
+        for (name in forgotten) {
+            if (HalalSanitizer.isExplicitlyNonHalal(name)) continue
+            val (qty, unit) = defaultAmountFor(name)
+            ingredients.add(
+                RecipeIngredientEntity(
+                    recipeId = 0L,
+                    nameAr = name,
+                    normalizedKey = IngredientNormalizer.normalizeKey(name),
+                    quantity = qty,
+                    unit = unit,
+                    isEstimated = true,
+                    sortOrder = ingredients.size
+                )
+            )
+            anyEstimated = true
+        }
+
         val deduplicatedSubs = substitutionsList.distinctBy {
             "${it.originalItem.lowercase()}|${it.halalReplacement}"
         }
@@ -872,6 +896,25 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
 - إذا ظهر مكون بوضوح في الفيديو دون ذكر اسمه أو مقداره، اكتبه مع `isEstimated = true`، ولا تخمّن مكونات لم تظهر.
 - إذا لم يُذكر المقدار، ضع تقديراً معقولاً للمكون المذكور فقط مع `isEstimated = true` و`hasEstimatedQuantities = true`.
 - رتّب الخطوات كما تحدث في المصدر.
+
+الاكتمال (مهم جداً):
+- شاهد الفيديو كاملاً من أوله إلى آخره، ولا تكتفِ بأوله أو بالعنوان. كل مكون يُضاف أو يُرش أو يُسكب أو يظهر في يد الطاهي أو على اللوح أو في الوعاء هو مكون في الوصفة.
+- لا تختصر الطبق في مكونين أو ثلاثة. اذكر كل مكون مستقل في كل مرحلة يمرّ بها الطبق، ومنها:
+  • التتبيلة أو النقع (بهارات، ثوم، لبن، ليمون، زيت).
+  • الحشوة (جبن، خضار، لحم، أعشاب).
+  • التغليف أو التغطيس على مراحل: طحين ثم بيض ثم بقسماط/بانكو، وزيت القلي.
+  • الصلصة: زبدة، ثوم أو بصل، قشطة/كريمة، حليب، جبن (بارميزان، موزاريلا، شيدر…)، مرق، بهارات وأعشاب.
+  • النشويات أو الأطباق الجانبية: معكرونة، أرز، خبز، بطاطس، وماء سلقها إن ذُكر ملحه.
+  • التزيين: بقدونس، جبن مبشور، سمسم، رشة فلفل.
+- إذا استُخدم المكون نفسه في مرحلتين (مثل الثوم في الحشوة وفي الصلصة) فاكتبه مرة واحدة بمجموع المقدار، أو مرتين مع توضيح المرحلة في الاسم مثل "زبدة (للصلصة)".
+- المكون الذي يظهر بوضوح دون أن يُسمّى أو دون مقدار يبقى في القائمة مع `isEstimated = true`؛ لا تحذفه بسبب غياب المقدار.
+- قبل الإجابة راجع بنفسك: كل مكون تذكره خطوة موجود في `ingredients`، وكل مكون في `ingredients` مستخدم في خطوة.
+
+الخطوات (مفصلة ومتسلسلة):
+- اكتب خطوة لكل إجراء رئيسي بترتيب حدوثه، ولا تدمج المراحل في 3 أو 4 أسطر عامة. الوصفة متعددة المراحل تحتاج عادةً 6 إلى 15 خطوة.
+- غطِّ كل مرحلة ظهرت: التحضير والتقطيع، التتبيل، الحشو، التغليف بالترتيب، القلي أو الخبز أو الطبخ، تحضير الصلصة خطوة بخطوة (تذويب الزبدة، تشويح الثوم، إضافة الكريمة ثم الجبن ثم البهارات)، سلق المعكرونة أو تجهيز الطبق الجانبي، الدمج، ثم التقديم والتزيين.
+- اذكر في الخطوة ما يظهر أو يُقال من درجة الحرارة أو قوة النار أو المدة بالأرقام (مثل "على نار متوسطة 5 دقائق") وعلامة النضج المرئية (حتى يصبح ذهبياً، حتى تتكثف الصلصة)، ولا تخترع مدة لم تُذكر ولم تظهر.
+- كل خطوة جملة أو جملتان واضحتان تبدأ بفعل أمر.
 - إذا لم يحتوِ المصدر على وصفة طبخ، اكتب ذلك في `summaryAr` ولا تخترع وصفة.
 
 قواعد الحلال:
@@ -933,6 +976,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
         },
         "ingredients" to JSONObject().apply {
             put("type", "ARRAY")
+            put("description", "كل مكون مستقل ظهر أو ذُكر في أي مرحلة: التتبيلة، الحشوة، التغليف، زيت القلي، الصلصة، الطبق الجانبي، التزيين")
             put("items", JSONObject().apply {
                 put("type", "OBJECT")
                 put("properties", JSONObject().apply {
@@ -947,6 +991,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
         },
         "steps" to JSONObject().apply {
             put("type", "ARRAY")
+            put("description", "خطوات مفصلة بترتيب الفيديو تغطي كل مرحلة: التحضير، الحشو، التغليف، الطبخ، الصلصة، الدمج، التقديم")
             put("items", JSONObject().put("type", "STRING"))
         }
     )
@@ -1030,6 +1075,20 @@ data class GroceryLookup(
 
 /** Nothing in the source could be read, even after the fallbacks. The message says why, in Arabic. */
 class SourceUnreadableException(message: String) : Exception(message)
+
+/** A modest starting amount for an ingredient added from the steps; always marked estimated. */
+private fun defaultAmountFor(name: String): Pair<Double, String> {
+    val f = RecipeQualityCheck.fold(name)
+    return when {
+        listOf("ملح", "فلفل", "كمون", "كركم", "بابريكا", "قرفه", "هيل", "زعفران", "بهارات", "كاري", "شطه").any { f.contains(it) } -> 1.0 to "رشة"
+        listOf("زيت", "زبده", "سمن", "خل", "صويا", "عسل", "معجون", "صلصه").any { f.contains(it) } -> 2.0 to "ملعقة كبيرة"
+        listOf("حليب", "كريمه", "قشطه", "مرق", "لبن", "زبادي").any { f.contains(it) } -> 1.0 to "كوب"
+        listOf("طحين", "دقيق", "ارز", "بقسماط", "بانكو", "سكر", "برغل", "شوفان", "جبن", "معكرونه").any { f.contains(it) } -> 1.0 to "كوب"
+        listOf("بقدونس", "كزبره", "نعناع", "شبت").any { f.contains(it) } -> 1.0 to "حزمة"
+        listOf("ثوم").any { f.contains(it) } -> 2.0 to "فص"
+        else -> 1.0 to "حبة"
+    }
+}
 
 private const val YOUTUBE_UNREADABLE =
     "لم يتمكن Gemini من مشاهدة فيديو YouTube هذا (قد يكون خاصاً أو مقيّد العمر أو غير متاح في منطقتك)، " +

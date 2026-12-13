@@ -52,6 +52,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -115,6 +116,7 @@ fun RecipesScreen(
     suggestionState: SuggestionUiState,
     onGenerateSuggestions: (String) -> Unit,
     onOpenCookNow: () -> Unit,
+    onOpenMealPlan: () -> Unit = {},
     forYouRecipes: List<RecipeDisplayModel> = emptyList(),
     modifier: Modifier = Modifier
 ) {
@@ -154,6 +156,17 @@ fun RecipesScreen(
                         onOpenAddRecipe = onOpenAddRecipe,
                         onOpenTelegramImport = onOpenTelegramImport
                     )
+                }
+
+                item {
+                    OutlinedButton(
+                        onClick = onOpenMealPlan,
+                        modifier = Modifier.fillMaxWidth().testTag("open_meal_plan_button")
+                    ) {
+                        Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("جدول الوجبات الأسبوعي")
+                    }
                 }
 
                 item {

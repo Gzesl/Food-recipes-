@@ -73,6 +73,9 @@ import com.example.ui.MainViewModel
 import com.example.ui.PendingSharePayload
 import com.example.ui.components.AddRecipeBottomSheet
 import com.example.ui.screens.ChefScreen
+import com.example.ui.screens.AddToPlanDialog
+import com.example.ui.screens.CookingModeScreen
+import com.example.ui.screens.MealPlanScreen
 import com.example.ui.screens.CookNowScreen
 import com.example.ui.screens.PantryScreen
 import com.example.ui.screens.RecipeDetailScreen
@@ -90,6 +93,9 @@ object Routes {
     const val CHEF = "chef"
     const val RECIPE_DETAIL = "recipe_detail/{recipeId}"
     fun recipeDetail(id: Long) = "recipe_detail/$id"
+    const val COOKING = "cooking/{recipeId}"
+    fun cooking(id: Long) = "cooking/$id"
+    const val MEAL_PLAN = "meal_plan"
 }
 
 private data class NavTabItem(
@@ -207,6 +213,12 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val chefMessages by viewModel.chefMessages.collectAsStateWithLifecycle()
     val chefBusy by viewModel.chefBusy.collectAsStateWithLifecycle()
     val chefError by viewModel.chefError.collectAsStateWithLifecycle()
+    val servingsChoice by viewModel.servingsChoice.collectAsStateWithLifecycle()
+    val cookingTimers by viewModel.cookingTimers.collectAsStateWithLifecycle()
+    val timerClock by viewModel.timerClock.collectAsStateWithLifecycle()
+    val planWeekStart by viewModel.planWeekStart.collectAsStateWithLifecycle()
+    val mealPlan by viewModel.mealPlan.collectAsStateWithLifecycle()
+    var addToPlanRecipe by remember { mutableStateOf<Pair<Long, String>?>(null) }
     val context = LocalContext.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -436,7 +448,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                                 launchSingleTop = true
                                 restoreState = true
                             }
-                        }
+                        },
+                        onOpenMealPlan = { navController.navigate(Routes.MEAL_PLAN) }
                     )
                 }
 
@@ -563,9 +576,20 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                     RecipeDetailScreen(
                         detail = detail,
                         onBack = { navController.popBackStack() },
-                        onAddMissingToShopping = { d ->
-                            viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr)
+                        onAddMissingToShopping = { d, factor ->
+                            viewModel.addMissingToShoppingList(d.pantryMatch, d.data.recipe.titleAr, factor)
                         },
+                        servings = servingsChoice[recipeId],
+                        onServingsChange = { viewModel.setServings(recipeId, it) },
+                        onSetVerified = viewModel::setRecipeVerified,
+                        onStartCooking = { id -> navController.navigate(Routes.cooking(id)) },
+                        onAddToPlan = { id -> addToPlanRecipe = id to (detail?.data?.recipe?.titleAr ?: "") },
+                        timers = cookingTimers,
+                        timerClock = timerClock,
+                        onStartTimer = { key, label, seconds ->
+                            viewModel.startTimer(recipeId, detail?.data?.recipe?.titleAr.orEmpty(), key, label, seconds)
+                        },
+                        onCancelTimer = viewModel::cancelTimer,
                         onAddSingleIngredientToShopping = viewModel::addSingleIngredientToShopping,
                         onUpdateIngredient = viewModel::updateIngredient,
                         onDeleteIngredient = viewModel::deleteIngredient,
@@ -592,8 +616,66 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onRemovePhoto = viewModel::removeRecipePhoto
                     )
                 }
+
+                composable(
+                    route = Routes.COOKING,
+                    arguments = listOf(navArgument("recipeId") { type = NavType.LongType })
+                ) { entry ->
+                    val recipeId = entry.arguments?.getLong("recipeId") ?: 0L
+                    val detail by viewModel.observeRecipeDetail(recipeId)
+                        .collectAsStateWithLifecycle(initialValue = null)
+                    val mediaVersion by viewModel.mediaVersion.collectAsStateWithLifecycle()
+                    val media by produceState(RecipeMedia(), recipeId, mediaVersion) {
+                        value = viewModel.loadRecipeMedia(recipeId)
+                    }
+                    CookingModeScreen(
+                        detail = detail,
+                        servings = servingsChoice[recipeId],
+                        onServingsChange = { viewModel.setServings(recipeId, it) },
+                        media = media,
+                        timers = cookingTimers,
+                        timerClock = timerClock,
+                        onStartTimer = { key, label, seconds ->
+                            viewModel.startTimer(recipeId, detail?.data?.recipe?.titleAr.orEmpty(), key, label, seconds)
+                        },
+                        onCancelTimer = viewModel::cancelTimer,
+                        onFinish = { factor ->
+                            viewModel.markRecipeAsCooked(recipeId, factor)
+                            navController.popBackStack()
+                        },
+                        onBack = { navController.popBackStack() }
+                    )
+                }
+
+                composable(Routes.MEAL_PLAN) {
+                    MealPlanScreen(
+                        weekStart = planWeekStart,
+                        entries = mealPlan,
+                        recipes = allRecipes,
+                        onShiftWeek = viewModel::shiftPlanWeek,
+                        onAdd = viewModel::addToMealPlan,
+                        onRemove = viewModel::removeFromMealPlan,
+                        onServingsChange = viewModel::setMealPlanServings,
+                        onOpenRecipe = { id -> navController.navigate(Routes.recipeDetail(id)) },
+                        onSendToShopping = viewModel::addMealPlanMissingToShopping,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
         }
+    }
+
+    addToPlanRecipe?.let { (id, title) ->
+        val chosen = servingsChoice[id] ?: allRecipes.firstOrNull { it.data.recipe.id == id }?.data?.recipe?.servings ?: 2
+        AddToPlanDialog(
+            recipeTitle = title,
+            servings = chosen,
+            onConfirm = { day, slot ->
+                viewModel.addToMealPlan(day, slot, id, chosen)
+                addToPlanRecipe = null
+            },
+            onDismiss = { addToPlanRecipe = null }
+        )
     }
 
     if (showAddSheet) {

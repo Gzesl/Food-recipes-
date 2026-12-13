@@ -34,6 +34,12 @@ import com.example.data.network.CartSection
 import com.example.data.network.ChefTurn
 import com.example.data.network.ExtractedRecipeResult
 import com.example.domain.RecipePantryMatch
+import com.example.domain.PlanDays
+import com.example.domain.ServingScaler
+import com.example.data.cooking.CookingTimerAlarms
+import com.example.data.local.MealPlanWithRecipe
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -985,9 +991,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addMissingToShoppingList(match: RecipePantryMatch, recipeTitleAr: String) {
+    fun addMissingToShoppingList(match: RecipePantryMatch, recipeTitleAr: String, factor: Double = 1.0) {
         viewModelScope.launch {
-            val count = repository.addMissingToShoppingList(match, recipeTitleAr)
+            val count = repository.addMissingToShoppingList(match, recipeTitleAr, factor)
             val msg = if (count > 0) {
                 "تمت إضافة $count مكون حلال ناقص إلى قائمة المقاضي"
             } else {
@@ -1033,9 +1039,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun markRecipeAsCooked(recipeId: Long) {
+    fun markRecipeAsCooked(recipeId: Long, factor: Double = 1.0) {
         viewModelScope.launch {
-            val summary = repository.markRecipeAsCooked(recipeId)
+            val summary = repository.markRecipeAsCooked(recipeId, factor)
             repository.recordTaste(TasteEvent.COOKED, recipeId)
             if (summary != null) {
                 val msg = if (summary.deductedCount > 0) {
@@ -1269,4 +1275,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissDuplicates() {
         if (_duplicateState.value is DuplicateUiState.Found) _duplicateState.value = DuplicateUiState.Idle
     }
+
+    // ---- Verification ("تمت المراجعة") ----
+
+    fun setRecipeVerified(recipeId: Long, verified: Boolean) {
+        viewModelScope.launch {
+            repository.setRecipeVerified(recipeId, verified)
+            _snackbarEvents.tryEmit(if (verified) "تم تعليم الوصفة كمراجَعة" else "أُلغيت علامة المراجعة")
+        }
+    }
+
+    // ---- Serving scaler: the chosen servings per recipe, shared by the recipe page and cooking mode ----
+
+    private val _servingsChoice = MutableStateFlow<Map<Long, Int>>(emptyMap())
+    val servingsChoice: StateFlow<Map<Long, Int>> = _servingsChoice.asStateFlow()
+
+    fun setServings(recipeId: Long, servings: Int) {
+        _servingsChoice.value = _servingsChoice.value + (recipeId to servings.coerceIn(1, 50))
+    }
+
+    // ---- Step timers ----
+
+    private val _timers = MutableStateFlow<List<CookingTimer>>(emptyList())
+    val cookingTimers: StateFlow<List<CookingTimer>> = _timers.asStateFlow()
+
+    private val _clock = MutableStateFlow(System.currentTimeMillis())
+    /** Ticks every second while a timer is running. */
+    val timerClock: StateFlow<Long> = _clock.asStateFlow()
+    private var tickJob: Job? = null
+
+    fun startTimer(recipeId: Long, recipeTitle: String, key: String, label: String, seconds: Int) {
+        val id = "$recipeId:$key"
+        val endAt = System.currentTimeMillis() + seconds * 1000L
+        val ctx = getApplication<Application>()
+        CookingTimerAlarms.dismissNotification(ctx, id)
+        CookingTimerAlarms.schedule(ctx, id, label, recipeTitle, endAt)
+        _timers.value = _timers.value.filterNot { it.id == id } +
+            CookingTimer(id, recipeId, recipeTitle, label, seconds, endAt)
+        ensureTicking()
+    }
+
+    fun cancelTimer(id: String) {
+        val ctx = getApplication<Application>()
+        CookingTimerAlarms.cancel(ctx, id)
+        CookingTimerAlarms.dismissNotification(ctx, id)
+        _timers.value = _timers.value.filterNot { it.id == id }
+    }
+
+    private fun ensureTicking() {
+        if (tickJob?.isActive == true) return
+        tickJob = viewModelScope.launch {
+            while (true) {
+                val now = System.currentTimeMillis()
+                _clock.value = now
+                val list = _timers.value
+                val due = list.filter { !it.finished && it.endAtMillis <= now }
+                if (due.isNotEmpty()) {
+                    val ctx = getApplication<Application>()
+                    due.forEach { t ->
+                        CookingTimerAlarms.cancel(ctx, t.id)
+                        CookingTimerAlarms.ring(ctx, t.id, t.label, t.recipeTitle)
+                        _snackbarEvents.tryEmit("انتهى المؤقت: ${t.label}")
+                    }
+                    _timers.value = list.map { if (it in due) it.copy(finished = true) else it }
+                }
+                if (_timers.value.none { !it.finished }) break
+                delay(1000L - (System.currentTimeMillis() % 1000L))
+            }
+        }
+    }
+
+    // ---- Weekly meal planner ----
+
+    private val _planWeekStart = MutableStateFlow(PlanDays.weekStart(PlanDays.today()))
+    val planWeekStart: StateFlow<Long> = _planWeekStart.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val mealPlan: StateFlow<List<MealPlanWithRecipe>> = _planWeekStart
+        .flatMapLatest { start -> repository.observeMealPlan(start, start + 6) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun shiftPlanWeek(weeks: Int) {
+        _planWeekStart.value = if (weeks == 0) PlanDays.weekStart(PlanDays.today()) else _planWeekStart.value + 7L * weeks
+    }
+
+    fun addToMealPlan(epochDay: Long, slot: String, recipeId: Long, servings: Int) {
+        viewModelScope.launch {
+            repository.addToMealPlan(epochDay, slot, recipeId, servings)
+            _snackbarEvents.tryEmit("أضيفت إلى جدول الوجبات: ${PlanDays.dayName(epochDay)} • $slot")
+        }
+    }
+
+    fun removeFromMealPlan(id: Long) {
+        viewModelScope.launch { repository.removeMealPlanEntry(id) }
+    }
+
+    fun setMealPlanServings(id: Long, servings: Int) {
+        viewModelScope.launch { repository.setMealPlanServings(id, servings) }
+    }
+
+    fun addMealPlanMissingToShopping() {
+        val start = _planWeekStart.value
+        viewModelScope.launch {
+            val lines = repository.addMealPlanMissingToShopping(start, start + 6)
+            _snackbarEvents.tryEmit(
+                if (lines > 0) "أضيف $lines صنف إلى المقاضي بعد دمج المتكرر وخصم المتوفر في المخزون"
+                else "كل ما تحتاجه وجبات هذا الأسبوع متوفر في المخزون"
+            )
+        }
+    }
+}
+
+data class CookingTimer(
+    val id: String,
+    val recipeId: Long,
+    val recipeTitle: String,
+    val label: String,
+    val totalSeconds: Int,
+    val endAtMillis: Long,
+    val finished: Boolean = false
+) {
+    fun remainingSeconds(now: Long): Int = ((endAtMillis - now + 999) / 1000).toInt().coerceAtLeast(0)
 }

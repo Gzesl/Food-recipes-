@@ -54,6 +54,11 @@ import com.example.domain.IngredientNormalizer
 import com.example.domain.PantryMatcher
 import com.example.domain.RecipePantryMatch
 import com.example.domain.StockMatchLevel
+import com.example.domain.IngredientStockMatch
+import com.example.domain.ServingScaler
+import com.example.domain.ShoppingMerge
+import com.example.data.local.MealPlanEntity
+import com.example.data.local.MealPlanWithRecipe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -65,6 +70,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import java.io.File
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.max
 
 data class RecipeDisplayModel(
@@ -116,6 +122,7 @@ class RecipeRepository(private val context: Context) {
     private val recipeDao = db.recipeDao()
     private val pantryDao = db.pantryDao()
     private val shoppingDao = db.shoppingDao()
+    private val mealPlanDao = db.mealPlanDao()
 
     fun observeRecipesWithPantryMatch(): Flow<List<RecipeDisplayModel>> =
         combine(
@@ -825,6 +832,7 @@ class RecipeRepository(private val context: Context) {
                 recipeDao.updateRecipe(keep)
                 mediaStore.adopt(copy.id, keepId)
                 shoppingDao.moveToRecipe(copy.id, keepId)
+                mealPlanDao.moveToRecipe(copy.id, keepId)
                 deleteRecipe(copy.id)
                 removed++
             }
@@ -988,22 +996,27 @@ class RecipeRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Adds what the recipe still needs at [factor] times its quantities (the serving scaler),
+     * after taking off what the pantry already has.
+     */
     suspend fun addMissingToShoppingList(
         match: RecipePantryMatch,
-        recipeTitleAr: String
+        recipeTitleAr: String,
+        factor: Double = 1.0
     ): Int {
         var added = 0
         for (itemMatch in match.ingredientMatches) {
-            if (itemMatch.level == StockMatchLevel.AVAILABLE) continue
             val ing = itemMatch.ingredient
+            val missing = scaledMissing(itemMatch, factor)
+            if (missing <= 0.0) continue
             val sanitized = HalalSanitizer.sanitizeIngredient(ing.nameAr, ing.halalNote)
             if (HalalSanitizer.isExplicitlyNonHalal(sanitized.nameAr)) continue
 
-            val qtyNeeded = max(0.1, itemMatch.missingQuantityInIngredientUnit)
             addOrMergeShoppingItem(
                 nameAr = sanitized.nameAr,
                 normalizedKey = sanitized.normalizedKey,
-                quantity = qtyNeeded,
+                quantity = max(0.1, ServingScaler.friendlyRound(missing, ing.unit)),
                 unit = ing.unit,
                 recipeId = match.recipeId,
                 recipeTitleAr = recipeTitleAr,
@@ -1012,6 +1025,20 @@ class RecipeRepository(private val context: Context) {
             added++
         }
         return added
+    }
+
+    /** What is still missing of one ingredient when the recipe is made at [factor] times. */
+    private fun scaledMissing(m: IngredientStockMatch, factor: Double): Double {
+        val ing = m.ingredient
+        if (abs(factor - 1.0) < 1e-9) {
+            return if (m.level == StockMatchLevel.AVAILABLE) 0.0 else m.missingQuantityInIngredientUnit
+        }
+        // A pinch or an unmeasured item that the pantry has is covered at any size.
+        if (m.level == StockMatchLevel.AVAILABLE && m.availableQuantityInIngredientUnit >= ing.quantity &&
+            (ing.unit == "رشة" || ing.quantity <= 0.0)
+        ) return 0.0
+        val needed = ing.quantity * factor
+        return max(0.0, needed - m.availableQuantityInIngredientUnit).let { if (it < 0.01) 0.0 else it }
     }
 
     suspend fun addSingleIngredientToShoppingList(
@@ -1041,7 +1068,7 @@ class RecipeRepository(private val context: Context) {
             quantity = max(0.1, quantity),
             unit = IngredientNormalizer.normalizeUnit(unit),
             recipeId = null,
-            recipeTitleAr = "إضافة يدوية",
+            recipeTitleAr = MANUAL_TITLE,
             halalNote = sanitized.halalNote
         )
     }
@@ -1060,8 +1087,17 @@ class RecipeRepository(private val context: Context) {
         if (existing != null) {
             val converted = IngredientNormalizer.convertQuantity(quantity, cleanUnit, existing.unit)
             if (converted != null) {
+                val titles = existing.recipeTitleAr.split(TITLE_SEPARATOR).map { it.trim() }.filter { it.isNotBlank() }
+                val sameRecipe = recipeTitleAr.isNotBlank() && recipeTitleAr != MANUAL_TITLE && recipeTitleAr in titles
                 shoppingDao.updateShoppingItem(
-                    existing.copy(quantity = existing.quantity + converted)
+                    existing.copy(
+                        // The same recipe added again (or at more servings) raises the amount
+                        // instead of doubling it; another recipe's need is added on top.
+                        quantity = if (sameRecipe) max(existing.quantity, converted) else existing.quantity + converted,
+                        recipeTitleAr = if (sameRecipe || recipeTitleAr.isBlank()) existing.recipeTitleAr
+                        else (titles + recipeTitleAr).distinct().joinToString(TITLE_SEPARATOR),
+                        halalNote = existing.halalNote.ifBlank { halalNote }
+                    )
                 )
                 return
             }
@@ -1148,7 +1184,7 @@ class RecipeRepository(private val context: Context) {
     suspend fun clearPurchasedShopping() = shoppingDao.clearPurchased()
 
     /** "تم الطبخ": increments the cooked count and deducts the used quantities from the pantry. */
-    suspend fun markRecipeAsCooked(recipeId: Long): CookedDeductionSummary? {
+    suspend fun markRecipeAsCooked(recipeId: Long, factor: Double = 1.0): CookedDeductionSummary? {
         val recipeWithIng = recipeDao.getRecipeById(recipeId) ?: return null
         recipeDao.incrementCookedCount(recipeId)
 
@@ -1158,11 +1194,12 @@ class RecipeRepository(private val context: Context) {
             val pantry = pantryDao.findByNormalizedKey(key) ?: continue
             if (pantry.quantity <= 0.0) continue
 
+            val used = ing.quantity * factor
             val deductAmount = IngredientNormalizer.convertQuantity(
-                quantity = ing.quantity,
+                quantity = used,
                 fromUnit = ing.unit,
                 toUnit = pantry.unit
-            ) ?: if (ing.unit == "رشة") 0.0 else minOf(pantry.quantity, ing.quantity)
+            ) ?: if (ing.unit == "رشة") 0.0 else minOf(pantry.quantity, used)
 
             if (deductAmount > 0.0) {
                 val remaining = max(0.0, pantry.quantity - deductAmount)
@@ -1184,11 +1221,72 @@ class RecipeRepository(private val context: Context) {
         )
     }
 
+    /** "تمت المراجعة": the user checked the recipe against its source. */
+    suspend fun setRecipeVerified(recipeId: Long, verified: Boolean) = recipeDao.setVerified(recipeId, verified)
+
+    // ---- Weekly meal planner ----
+
+    fun observeMealPlan(fromDay: Long, toDay: Long): Flow<List<MealPlanWithRecipe>> =
+        mealPlanDao.observeRange(fromDay, toDay)
+
+    suspend fun addToMealPlan(epochDay: Long, slot: String, recipeId: Long, servings: Int) {
+        mealPlanDao.insert(MealPlanEntity(epochDay = epochDay, slot = slot, recipeId = recipeId, servings = servings.coerceIn(1, 50)))
+    }
+
+    suspend fun removeMealPlanEntry(id: Long) = mealPlanDao.deleteById(id)
+
+    suspend fun setMealPlanServings(id: Long, servings: Int) = mealPlanDao.setServings(id, servings.coerceIn(1, 50))
+
+    /**
+     * Sends everything the planned meals between the two days still need to the shopping list:
+     * the same item across recipes becomes one line, and what the pantry holds is taken off.
+     * Returns how many lines were added or raised.
+     */
+    suspend fun addMealPlanMissingToShopping(fromDay: Long, toDay: Long): Int {
+        val entries = mealPlanDao.getRange(fromDay, toDay).filter { it.recipe != null }
+        if (entries.isEmpty()) return 0
+        val needs = entries.flatMap { e ->
+            val rw = e.recipe!!
+            val factor = ServingScaler.factor(rw.recipe.servings, e.entry.servings)
+            rw.ingredients.mapNotNull { ing ->
+                val sanitized = HalalSanitizer.sanitizeIngredient(ing.nameAr, ing.halalNote)
+                if (HalalSanitizer.isExplicitlyNonHalal(sanitized.nameAr)) return@mapNotNull null
+                ShoppingMerge.Need(
+                    key = ing.normalizedKey.ifBlank { sanitized.normalizedKey },
+                    name = sanitized.nameAr,
+                    quantity = if (ing.quantity <= 0.0) 1.0 else ing.quantity * factor,
+                    unit = ing.unit,
+                    recipeTitle = rw.recipe.titleAr,
+                    halalNote = sanitized.halalNote
+                )
+            }
+        }
+        val pantry = pantryDao.getAllPantrySnapshot()
+            .filter { it.status != PantryStatus.OUT }
+            .map { ShoppingMerge.Stock(it.normalizedKey, it.quantity, it.unit) }
+        val lines = ShoppingMerge.merge(needs, pantry)
+        val planTitle = "جدول الوجبات"
+        for (line in lines) {
+            addOrMergeShoppingItem(
+                nameAr = line.name,
+                normalizedKey = line.key,
+                quantity = max(0.1, line.quantity),
+                unit = line.unit,
+                recipeId = null,
+                recipeTitleAr = if (line.recipeTitles.size == 1) line.recipeTitles.first() else planTitle,
+                halalNote = line.halalNote
+            )
+        }
+        return lines.size
+    }
+
     suspend fun exportBackup(uri: Uri): BackupRestoreResult = backupManager.exportToUri(uri)
 
     suspend fun importBackup(uri: Uri): BackupRestoreResult = backupManager.importFromUri(uri)
 
     private companion object {
+        const val TITLE_SEPARATOR = "، "
+        const val MANUAL_TITLE = "إضافة يدوية"
         /** Typed text at least this long is treated as a recipe even if the link was blocked. */
         const val MIN_TYPED_RECIPE_CHARS = 40
         /** Videos or sound clips read per recipe (each can be long). */

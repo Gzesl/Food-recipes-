@@ -73,6 +73,9 @@ interface RecipeDao {
     @Query("UPDATE recipes SET thumbnailUri = :uri WHERE id = :recipeId")
     suspend fun setThumbnail(recipeId: Long, uri: String)
 
+    @Query("UPDATE recipes SET isVerified = :verified WHERE id = :recipeId")
+    suspend fun setVerified(recipeId: Long, verified: Boolean)
+
     @Query("SELECT COUNT(*) FROM recipes WHERE thumbnailUri = :uri")
     suspend fun countUsingThumbnail(uri: String): Int
 
@@ -154,4 +157,27 @@ interface ShoppingDao {
 
     @Query("DELETE FROM shopping_items")
     suspend fun deleteAllShoppingItems()
+}
+
+@Dao
+interface MealPlanDao {
+    @Transaction
+    @Query("SELECT * FROM meal_plan WHERE epochDay BETWEEN :fromDay AND :toDay ORDER BY epochDay ASC, createdAt ASC")
+    fun observeRange(fromDay: Long, toDay: Long): Flow<List<MealPlanWithRecipe>>
+
+    @Transaction
+    @Query("SELECT * FROM meal_plan WHERE epochDay BETWEEN :fromDay AND :toDay ORDER BY epochDay ASC, createdAt ASC")
+    suspend fun getRange(fromDay: Long, toDay: Long): List<MealPlanWithRecipe>
+
+    @Insert
+    suspend fun insert(entry: MealPlanEntity): Long
+
+    @Query("DELETE FROM meal_plan WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("UPDATE meal_plan SET servings = :servings WHERE id = :id")
+    suspend fun setServings(id: Long, servings: Int)
+
+    @Query("UPDATE meal_plan SET recipeId = :toRecipeId WHERE recipeId = :fromRecipeId")
+    suspend fun moveToRecipe(fromRecipeId: Long, toRecipeId: Long)
 }
