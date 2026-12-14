@@ -89,17 +89,23 @@ fun BatchCompletionCard(
                 }
                 is BatchCompletionUiState.Running -> {
                     Text(
-                        "جاري التكميل… ${state.done} من ${state.total}\n${state.currentTitle}",
+                        if (state.total == 0) state.currentTitle
+                        else "جاري التكميل… المتبقي ${state.total - state.done} من ${state.total}\n${state.currentTitle}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         maxLines = 2
                     )
-                    LinearProgressIndicator(
-                        progress = { if (state.total == 0) 0f else state.done.toFloat() / state.total },
-                        modifier = Modifier.fillMaxWidth().height(6.dp)
-                    )
+                    if (state.total == 0) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp))
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { state.done.toFloat() / state.total },
+                            modifier = Modifier.fillMaxWidth().height(6.dp)
+                        )
+                    }
                     Text(
-                        "حُدّثت ${state.updated}" + if (state.failed > 0) " • تعذر ${state.failed}" else "",
+                        "حُدّثت ${state.updated}" + (if (state.failed > 0) " • متعثرة ${state.failed}" else "") +
+                            " • يستمر في الخلفية عند قفل الشاشة",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
@@ -123,7 +129,7 @@ fun BatchCompletionCard(
                         )
                     }
                     if (state.failed > 0) {
-                        Text("تعذر تكميل ${state.failed} وصفة؛ يمكنك المحاولة لاحقاً", style = MaterialTheme.typography.bodySmall, color = WarningAmber)
+                        Text("تعذر تكميل ${state.failed} وصفة في هذه الجولة", style = MaterialTheme.typography.bodySmall, color = WarningAmber)
                     }
                     state.note?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
@@ -135,7 +141,15 @@ fun BatchCompletionCard(
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                     }
-                    TextButton(onClick = onDismiss) { Text("حسناً") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (state.stuck > 0) {
+                            Button(
+                                onClick = { onStart(CompletionScope.STUCK, true) },
+                                modifier = Modifier.testTag("batch_retry_stuck_button")
+                            ) { Text("إعادة المتعثرة (${state.stuck})") }
+                        }
+                        TextButton(onClick = onDismiss) { Text("حسناً") }
+                    }
                 }
             }
         }
@@ -164,12 +178,9 @@ private fun BatchOptionsDialog(
     var scope by remember { mutableStateOf(CompletionScope.INCOMPLETE) }
     var includeVerified by remember { mutableStateOf(false) }
     val c = counts
-    val selected = when {
-        c == null -> null
-        scope == CompletionScope.INCOMPLETE -> if (includeVerified) c.incompleteWithVerified else c.incomplete
-        scope == CompletionScope.UNREVIEWED -> c.unreviewed
-        else -> if (includeVerified) c.total else c.total - c.verified
-    }
+    // "المتعثرة" are retried whatever their review mark: they were chosen in an earlier run.
+    val effectiveVerified = includeVerified || scope == CompletionScope.STUCK
+    val selected = c?.count(scope, effectiveVerified)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -179,23 +190,33 @@ private fun BatchOptionsDialog(
                 if (c == null) {
                     Text("جاري فحص الوصفات…")
                 } else {
-                    ScopeOption("الوصفات الناقصة فقط (${if (includeVerified) c.incompleteWithVerified else c.incomplete})", scope == CompletionScope.INCOMPLETE) {
+                    if (c.processed > 0) {
+                        Text(
+                            "صُحّحت ${c.processed} من ${c.candidates.size} وصفة سابقاً، ولن تُعاد إلا باختيار «كل الوصفات».",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    ScopeOption("الناقصة غير المصححة (${c.count(CompletionScope.INCOMPLETE, includeVerified)})", scope == CompletionScope.INCOMPLETE) {
                         scope = CompletionScope.INCOMPLETE
                     }
-                    ScopeOption("كل الوصفات غير المراجَعة (${c.unreviewed})", scope == CompletionScope.UNREVIEWED) {
-                        scope = CompletionScope.UNREVIEWED
+                    ScopeOption("كل غير المصححة (${c.count(CompletionScope.UNPROCESSED, includeVerified)})", scope == CompletionScope.UNPROCESSED) {
+                        scope = CompletionScope.UNPROCESSED
                     }
-                    ScopeOption("كل الوصفات (${if (includeVerified) c.total else c.total - c.verified})", scope == CompletionScope.ALL) {
+                    ScopeOption("المتعثرة: تعذّرت أو توقفت (${c.count(CompletionScope.STUCK, true)})", scope == CompletionScope.STUCK) {
+                        scope = CompletionScope.STUCK
+                    }
+                    ScopeOption("كل الوصفات، مع إعادة المصححة (${c.count(CompletionScope.ALL, includeVerified)})", scope == CompletionScope.ALL) {
                         scope = CompletionScope.ALL
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().clickable(enabled = scope != CompletionScope.UNREVIEWED) { includeVerified = !includeVerified }
+                        modifier = Modifier.fillMaxWidth().clickable(enabled = scope != CompletionScope.STUCK) { includeVerified = !includeVerified }
                     ) {
                         Checkbox(
-                            checked = includeVerified && scope != CompletionScope.UNREVIEWED,
+                            checked = effectiveVerified,
                             onCheckedChange = { includeVerified = it },
-                            enabled = scope != CompletionScope.UNREVIEWED
+                            enabled = scope != CompletionScope.STUCK
                         )
                         Text(
                             "تضمين الوصفات التي تمت مراجعتها (${c.verified}) — ستُلغى علامة المراجعة",
@@ -203,7 +224,7 @@ private fun BatchOptionsDialog(
                         )
                     }
                     Text(
-                        "لا تُحذف أي مكونات أو خطوات موجودة، والصور والمقاطع والمصدر تبقى كما هي. قد يستغرق الأمر بضع ثوانٍ لكل وصفة.",
+                        "يعمل في الخلفية حتى مع قفل الشاشة، وتُحفظ كل وصفة فور اكتمالها. لا تُحذف مكونات أو خطوات موجودة، والصور والمقاطع والمصدر تبقى كما هي.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -212,7 +233,7 @@ private fun BatchOptionsDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onStart(scope, includeVerified && scope != CompletionScope.UNREVIEWED) },
+                onClick = { onStart(scope, effectiveVerified) },
                 enabled = (selected ?: 0) > 0,
                 modifier = Modifier.testTag("batch_start_button")
             ) { Text(if (selected == null) "ابدأ" else "ابدأ ($selected)") }

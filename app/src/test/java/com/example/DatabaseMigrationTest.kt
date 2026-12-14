@@ -46,7 +46,7 @@ class DatabaseMigrationTest {
         }
 
         val room = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .allowMainThreadQueries()
             .build()
         try {
@@ -59,6 +59,7 @@ class DatabaseMigrationTest {
             assertEquals(1, room.pantryDao().getAllPantrySnapshot().size)
             assertFalse(recipe.recipe.isVerified)
             assertEquals("[]", recipe.recipe.completedStepsJson)
+            assertEquals(0, recipe.recipe.batchStatus)
             // The meal planner table exists after the upgrade and links to recipes.
             room.mealPlanDao().insert(com.example.data.local.MealPlanEntity(epochDay = 20800, slot = "غداء", recipeId = 7L, servings = 4))
             assertEquals(1, room.mealPlanDao().getRange(20800, 20806).size)

@@ -67,6 +67,9 @@ interface RecipeDao {
     @Update
     suspend fun updateRecipe(recipe: RecipeEntity)
 
+    @Query("UPDATE recipes SET batchStatus = :status WHERE id = :recipeId")
+    suspend fun setBatchStatus(recipeId: Long, status: Int)
+
     @Query("UPDATE recipes SET cookedCount = cookedCount + 1 WHERE id = :recipeId")
     suspend fun incrementCookedCount(recipeId: Long)
 

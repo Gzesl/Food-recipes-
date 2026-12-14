@@ -122,7 +122,7 @@ fun RecipesScreen(
     onOpenCookNow: () -> Unit,
     onOpenMealPlan: () -> Unit = {},
     batchCompletion: BatchCompletionUiState = BatchCompletionUiState.Idle,
-    loadBatchCounts: suspend () -> BatchCounts = { BatchCounts(0, 0, 0, 0, 0) },
+    loadBatchCounts: suspend () -> BatchCounts = { BatchCounts(emptyList()) },
     onStartBatchCompletion: (RecipeRepository.CompletionScope, Boolean) -> Unit = { _, _ -> },
     onCancelBatchCompletion: () -> Unit = {},
     onDismissBatchCompletion: () -> Unit = {},

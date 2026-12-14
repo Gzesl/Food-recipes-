@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -1462,81 +1463,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- "تصحيح وتكميل الوجبات": the same completion across many recipes ----
+    // ---- "تصحيح وتكميل الوجبات": runs in BatchCompletionWorker; this only follows it ----
 
-    private val _batchCompletion = MutableStateFlow<BatchCompletionUiState>(BatchCompletionUiState.Idle)
-    val batchCompletion: StateFlow<BatchCompletionUiState> = _batchCompletion.asStateFlow()
-    private var batchJob: Job? = null
+    private val batchPrefs = application.getSharedPreferences("batch_completion", android.content.Context.MODE_PRIVATE)
+    private val dismissedBatchId = MutableStateFlow(batchPrefs.getString("dismissed_id", "").orEmpty())
+    /** The last running progress seen, so a stopped run can still report what it got through. */
+    private var lastRunning: BatchCompletionUiState.Running? = null
 
-    /** Counts for the batch dialog: how many recipes each choice would cover. */
-    suspend fun batchCounts(): BatchCounts {
-        val all = repository.completionCandidates()
-        return BatchCounts(
-            total = all.size,
-            verified = all.count { it.isVerified },
-            incomplete = all.count { it.incomplete && !it.isVerified },
-            incompleteWithVerified = all.count { it.incomplete },
-            unreviewed = all.count { !it.isVerified }
-        )
+    val batchCompletion: StateFlow<BatchCompletionUiState> =
+        androidx.work.WorkManager.getInstance(application)
+            .getWorkInfosForUniqueWorkFlow(com.example.data.batch.BatchCompletionWorker.WORK_NAME)
+            .combine(dismissedBatchId) { infos, dismissed -> infos.lastOrNull() to dismissed }
+            .map { (info, dismissed) -> toBatchState(info, dismissed) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BatchCompletionUiState.Idle)
+
+    private suspend fun toBatchState(info: androidx.work.WorkInfo?, dismissed: String): BatchCompletionUiState {
+        info ?: return BatchCompletionUiState.Idle
+        val W = com.example.data.batch.BatchCompletionWorker.Companion
+        return when (info.state) {
+            androidx.work.WorkInfo.State.ENQUEUED, androidx.work.WorkInfo.State.BLOCKED ->
+                BatchCompletionUiState.Running(0, 0, if (info.runAttemptCount > 0) "سيُستأنف عند توفر الاتصال…" else "جاري التجهيز…", 0, 0)
+            androidx.work.WorkInfo.State.RUNNING -> {
+                val p = info.progress
+                BatchCompletionUiState.Running(
+                    done = p.getInt(W.KEY_DONE, 0),
+                    total = p.getInt(W.KEY_TOTAL, 0),
+                    currentTitle = p.getString(W.KEY_TITLE) ?: "جاري التجهيز…",
+                    updated = p.getInt(W.KEY_UPDATED, 0),
+                    failed = p.getInt(W.KEY_FAILED, 0)
+                ).also { if (it.total > 0) lastRunning = it }
+            }
+            else -> {
+                if (info.id.toString() == dismissed) return BatchCompletionUiState.Idle
+                val stuck = runCatching {
+                    repository.completionCandidates().count { com.example.data.local.BatchStatus.isStuck(it.status) }
+                }.getOrDefault(0)
+                if (info.state == androidx.work.WorkInfo.State.SUCCEEDED) {
+                    val o = info.outputData
+                    BatchCompletionUiState.Done(
+                        checked = o.getInt(W.KEY_CHECKED, 0),
+                        updated = o.getInt(W.KEY_UPDATED, 0),
+                        unchanged = o.getInt(W.KEY_UNCHANGED, 0),
+                        failed = o.getInt(W.KEY_FAILED, 0),
+                        note = o.getString(W.KEY_NOTE),
+                        stuck = stuck
+                    )
+                } else {
+                    val r = lastRunning
+                    BatchCompletionUiState.Done(
+                        checked = r?.done ?: 0,
+                        updated = r?.updated ?: 0,
+                        unchanged = ((r?.done ?: 0) - (r?.updated ?: 0) - (r?.failed ?: 0)).coerceAtLeast(0),
+                        failed = r?.failed ?: 0,
+                        note = "أُوقف التكميل؛ كل وصفة اكتملت قبل الإيقاف محفوظة",
+                        stuck = stuck
+                    )
+                }
+            }
+        }
     }
 
+    /** The user's recipes with their batch status, for the counts in the batch dialog. */
+    suspend fun batchCounts(): BatchCounts = BatchCounts(repository.completionCandidates())
+
     fun startBatchCompletion(scope: RecipeRepository.CompletionScope, includeVerified: Boolean) {
-        if (batchJob?.isActive == true) return
+        if (batchCompletion.value is BatchCompletionUiState.Running) return
         if (settings.value.geminiApiKey.isBlank()) {
             _snackbarEvents.tryEmit("أضف مفتاح Gemini من الإعدادات لاستخدام تصحيح وتكميل الوجبات")
             return
         }
-        batchJob = viewModelScope.launch {
-            val targets = repository.selectForCompletion(repository.completionCandidates(), scope, includeVerified)
-            if (targets.isEmpty()) {
-                _batchCompletion.value = BatchCompletionUiState.Done(0, 0, 0, 0, "لا توجد وصفات تحتاج تكميلاً بهذا الاختيار")
-                return@launch
-            }
-            var updated = 0
-            var unchanged = 0
-            var failed = 0
-            var stopReason: String? = null
-            for ((index, c) in targets.withIndex()) {
-                _batchCompletion.value = BatchCompletionUiState.Running(index, targets.size, c.title, updated, failed)
-                try {
-                    val result = repository.completeRecipe(c.id)
-                    if (repository.applyCompletion(c.id, result)) updated++ else unchanged++
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: com.example.data.network.GeminiApiException) {
-                    failed++
-                    // A bad key or a refused request will fail for every recipe: stop early.
-                    if (!e.isTransient && !e.isModelUnavailable && e !is com.example.data.network.GeminiEmptyResponseException) {
-                        stopReason = e.localizedMessage
-                        break
-                    }
-                    delay(4000)
-                } catch (e: Exception) {
-                    failed++
-                }
-                _batchCompletion.value = BatchCompletionUiState.Running(index + 1, targets.size, c.title, updated, failed)
-                // A short pause between recipes keeps within the free request limits.
-                if (index < targets.lastIndex) delay(1500)
-            }
-            val checked = updated + unchanged + failed
-            _batchCompletion.value = BatchCompletionUiState.Done(checked, updated, unchanged, failed, stopReason)
-        }
-        batchJob?.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
-                val running = _batchCompletion.value as? BatchCompletionUiState.Running
-                _batchCompletion.value = BatchCompletionUiState.Done(
-                    running?.done ?: 0, running?.updated ?: 0, (running?.done ?: 0) - (running?.updated ?: 0) - (running?.failed ?: 0), running?.failed ?: 0, "أُوقف التكميل؛ ما اكتمل قبل الإيقاف محفوظ"
-                )
-            }
-        }
+        lastRunning = null
+        com.example.data.batch.BatchCompletionWorker.start(getApplication(), scope, includeVerified)
     }
 
     fun cancelBatchCompletion() {
-        batchJob?.cancel()
+        com.example.data.batch.BatchCompletionWorker.cancel(getApplication())
     }
 
     fun dismissBatchCompletion() {
-        if (_batchCompletion.value is BatchCompletionUiState.Done) _batchCompletion.value = BatchCompletionUiState.Idle
+        viewModelScope.launch {
+            val info = androidx.work.WorkManager.getInstance(getApplication())
+                .getWorkInfosForUniqueWorkFlow(com.example.data.batch.BatchCompletionWorker.WORK_NAME)
+                .first().lastOrNull() ?: return@launch
+            if (info.state.isFinished) {
+                batchPrefs.edit().putString("dismissed_id", info.id.toString()).apply()
+                dismissedBatchId.value = info.id.toString()
+            }
+        }
     }
 
     fun dismissCompletion() {
@@ -1545,18 +1558,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
 }
 
-data class BatchCounts(
-    val total: Int,
-    val verified: Int,
-    val incomplete: Int,
-    val incompleteWithVerified: Int,
-    val unreviewed: Int
-)
+/** Every own recipe with its batch status; the dialog counts each choice from this. */
+data class BatchCounts(val candidates: List<RecipeRepository.CompletionCandidate>) {
+    fun count(scope: RecipeRepository.CompletionScope, includeVerified: Boolean) =
+        com.example.data.repository.BatchSelection.select(candidates, scope, includeVerified).size
+    val verified get() = candidates.count { it.isVerified }
+    val processed get() = candidates.count { com.example.data.local.BatchStatus.isProcessed(it.status) }
+}
 
 sealed class BatchCompletionUiState {
     data object Idle : BatchCompletionUiState()
     data class Running(val done: Int, val total: Int, val currentTitle: String, val updated: Int, val failed: Int) : BatchCompletionUiState()
-    data class Done(val checked: Int, val updated: Int, val unchanged: Int, val failed: Int, val note: String?) : BatchCompletionUiState()
+    data class Done(val checked: Int, val updated: Int, val unchanged: Int, val failed: Int, val note: String?, val stuck: Int = 0) : BatchCompletionUiState()
 }
 
 /** "تحسين وتكميل الوصفة": asking, then a preview of what would change, applied only on confirm. */

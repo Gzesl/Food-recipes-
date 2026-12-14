@@ -48,8 +48,23 @@ data class RecipeEntity(
     /** The user checked the ingredients and steps against the source ("تمت المراجعة"). */
     @ColumnInfo(defaultValue = "0") val isVerified: Boolean = false,
     /** Steps added by "تحسين وتكميل الوصفة" (JSON array of their text), shown flagged until reviewed. */
-    @ColumnInfo(defaultValue = "'[]'") val completedStepsJson: String = "[]"
+    @ColumnInfo(defaultValue = "'[]'") val completedStepsJson: String = "[]",
+    /** Where the recipe stands in "تصحيح وتكميل الوجبات" (see [BatchStatus]). */
+    @ColumnInfo(defaultValue = "0") val batchStatus: Int = 0
 )
+
+/** Per-recipe state of the batch completion, kept in Room so it survives the app being stopped. */
+object BatchStatus {
+    const val NONE = 0
+    const val DONE = 1
+    const val FAILED = 2
+    const val UNCHANGED = 3
+    /** Being completed now; left like this when the run is stopped mid-recipe ("متعثرة"). */
+    const val IN_PROGRESS = 4
+
+    fun isProcessed(status: Int) = status == DONE || status == UNCHANGED
+    fun isStuck(status: Int) = status == FAILED || status == IN_PROGRESS
+}
 
 @Entity(
     tableName = "recipe_ingredients",

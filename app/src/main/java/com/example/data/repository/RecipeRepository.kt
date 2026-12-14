@@ -511,9 +511,19 @@ class RecipeRepository(private val context: Context) {
         return true
     }
 
-    enum class CompletionScope { INCOMPLETE, UNREVIEWED, ALL }
+    /**
+     * Which recipes "تصحيح وتكميل الوجبات" covers. Recipes already completed (or checked and left
+     * as they were) are skipped by every choice except [ALL], so the count goes down as it works.
+     */
+    enum class CompletionScope { INCOMPLETE, UNPROCESSED, STUCK, ALL }
 
-    data class CompletionCandidate(val id: Long, val title: String, val isVerified: Boolean, val incomplete: Boolean)
+    data class CompletionCandidate(
+        val id: Long,
+        val title: String,
+        val isVerified: Boolean,
+        val incomplete: Boolean,
+        val status: Int = com.example.data.local.BatchStatus.NONE
+    )
 
     /** The user's own recipes with whether each looks incomplete, for the batch completion. */
     suspend fun completionCandidates(): List<CompletionCandidate> =
@@ -530,18 +540,16 @@ class RecipeRepository(private val context: Context) {
                 id = rw.recipe.id,
                 title = rw.recipe.titleAr,
                 isVerified = rw.recipe.isVerified,
-                incomplete = com.example.domain.RecipeQualityCheck.needsCompletion(rw.ingredients.size, steps, report)
+                incomplete = com.example.domain.RecipeQualityCheck.needsCompletion(rw.ingredients.size, steps, report),
+                status = rw.recipe.batchStatus
             )
         }
 
     fun selectForCompletion(all: List<CompletionCandidate>, scope: CompletionScope, includeVerified: Boolean) =
-        all.filter { c ->
-            (includeVerified || !c.isVerified) && when (scope) {
-                CompletionScope.INCOMPLETE -> c.incomplete
-                CompletionScope.UNREVIEWED -> !c.isVerified
-                CompletionScope.ALL -> true
-            }
-        }
+        BatchSelection.select(all, scope, includeVerified)
+
+    suspend fun setBatchStatus(recipeId: Long, status: Int) = recipeDao.setBatchStatus(recipeId, status)
+
 
     /** Uses one of the recipe's stills as its dish photo. */
     suspend fun setRecipePhotoFromFile(recipeId: Long, file: File): Boolean {
@@ -1503,5 +1511,22 @@ class RecipeRepository(private val context: Context) {
         const val MAX_IMAGES = 60
         /** About 14 MB of images inline, below the model's per-request limit. */
         const val MAX_INLINE_IMAGE_CHARS = 14_000_000
+    }
+}
+
+/** Picks the recipes a batch completion covers; pure, so the dialog can count without a query. */
+object BatchSelection {
+    fun select(
+        all: List<RecipeRepository.CompletionCandidate>,
+        scope: RecipeRepository.CompletionScope,
+        includeVerified: Boolean
+    ) = all.filter { c ->
+        val processed = com.example.data.local.BatchStatus.isProcessed(c.status)
+        (includeVerified || !c.isVerified) && when (scope) {
+            RecipeRepository.CompletionScope.INCOMPLETE -> c.incomplete && !processed
+            RecipeRepository.CompletionScope.UNPROCESSED -> !processed
+            RecipeRepository.CompletionScope.STUCK -> com.example.data.local.BatchStatus.isStuck(c.status)
+            RecipeRepository.CompletionScope.ALL -> true
+        }
     }
 }
