@@ -1459,8 +1459,27 @@ class RecipeRepository(private val context: Context) {
      * Returns how many lines were added or raised.
      */
     suspend fun addMealPlanMissingToShopping(fromDay: Long, toDay: Long): Int {
+        val lines = mealPlanShoppingLines(fromDay, toDay)
+        if (lines.isEmpty()) return 0
+        val planTitle = "جدول الوجبات"
+        for (line in lines) {
+            addOrMergeShoppingItem(
+                nameAr = line.name,
+                normalizedKey = line.key,
+                quantity = max(0.1, line.quantity),
+                unit = line.unit,
+                recipeId = null,
+                recipeTitleAr = if (line.recipeTitles.size == 1) line.recipeTitles.first() else planTitle,
+                halalNote = line.halalNote
+            )
+        }
+        return lines.size
+    }
+
+    /** What the planned meals still need after the pantry, merged across recipes (also used for the cost preview). */
+    suspend fun mealPlanShoppingLines(fromDay: Long, toDay: Long): List<ShoppingMerge.Line> {
         val entries = mealPlanDao.getRange(fromDay, toDay).filter { it.recipe != null }
-        if (entries.isEmpty()) return 0
+        if (entries.isEmpty()) return emptyList()
         val needs = entries.flatMap { e ->
             val rw = e.recipe!!
             val factor = ServingScaler.factor(rw.recipe.servings, e.entry.servings)
@@ -1480,20 +1499,15 @@ class RecipeRepository(private val context: Context) {
         val pantry = pantryDao.getAllPantrySnapshot()
             .filter { it.status != PantryStatus.OUT }
             .map { ShoppingMerge.Stock(it.normalizedKey, it.quantity, it.unit) }
-        val lines = ShoppingMerge.merge(needs, pantry)
-        val planTitle = "جدول الوجبات"
-        for (line in lines) {
-            addOrMergeShoppingItem(
-                nameAr = line.name,
-                normalizedKey = line.key,
-                quantity = max(0.1, line.quantity),
-                unit = line.unit,
-                recipeId = null,
-                recipeTitleAr = if (line.recipeTitles.size == 1) line.recipeTitles.first() else planTitle,
-                halalNote = line.halalNote
-            )
+        return ShoppingMerge.merge(needs, pantry)
+    }
+
+    /** Saves a typed price on a shopping line and remembers it as that item's default. */
+    suspend fun setShoppingPrice(item: ShoppingItemEntity, price: Double) {
+        shoppingDao.setPrice(item.id, price.coerceAtLeast(0.0))
+        com.example.domain.PriceEstimator.remember(price, item.quantity, item.unit)?.let {
+            settingsStore.rememberPrice(item.normalizedKey, it)
         }
-        return lines.size
     }
 
     suspend fun exportBackup(uri: Uri): BackupRestoreResult = backupManager.exportToUri(uri)

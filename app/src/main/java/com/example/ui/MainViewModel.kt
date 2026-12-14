@@ -1414,6 +1414,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** "تحضير مسبق": the same recipe on several days and meals at once. */
+    fun addToMealPlanMany(recipeId: Long, servings: Int, targets: List<Pair<Long, String>>) {
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            targets.forEach { (day, slot) -> repository.addToMealPlan(day, slot, recipeId, servings) }
+            _snackbarEvents.tryEmit(
+                if (targets.size == 1) "أضيفت إلى جدول الوجبات: ${PlanDays.dayName(targets[0].first)} • ${targets[0].second}"
+                else "أضيفت إلى ${targets.size} وجبات في الجدول (تحضير مسبق)"
+            )
+        }
+    }
+
+    // ---- "ميزانية المقاضي", calorie target and kitchen tools ----
+
+    val priceMemory: StateFlow<Map<String, com.example.domain.PriceEstimator.Remembered>> =
+        repository.settingsStore.priceMemoryFlow
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    /** Estimated cost of what this week's plan still needs to buy, and how many items had no price. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val planCost: StateFlow<PlanCost?> = combine(mealPlan, pantryItems, priceMemory) { plan, _, memory -> plan to memory }
+        .flatMapLatest { (plan, memory) ->
+            kotlinx.coroutines.flow.flow {
+                if (plan.none { it.recipe != null }) { emit(null); return@flow }
+                val start = _planWeekStart.value
+                val lines = repository.mealPlanShoppingLines(start, start + 6)
+                var total = 0.0
+                var unknown = 0
+                for (l in lines) {
+                    val p = com.example.domain.PriceEstimator.estimate(l.key, l.name, l.quantity, l.unit, memory)
+                    if (p == null) unknown++ else total += p
+                }
+                emit(PlanCost(total, lines.size, unknown))
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun saveBudget(weekly: Double, currency: String) {
+        viewModelScope.launch { repository.settingsStore.saveBudget(weekly, currency) }
+    }
+
+    fun saveDailyCalorieTarget(kcal: Int) {
+        viewModelScope.launch { repository.settingsStore.saveDailyCalorieTarget(kcal) }
+    }
+
+    fun saveOwnedAppliances(ids: Set<String>) {
+        viewModelScope.launch { repository.settingsStore.saveOwnedAppliances(ids) }
+    }
+
+    fun setShoppingPrice(item: ShoppingItemEntity, price: Double) {
+        viewModelScope.launch { repository.setShoppingPrice(item, price) }
+    }
+
     // ---- Saved clips and "تحسين وتكميل الوصفة" ----
 
     fun recheckRecipeMedia(recipeId: Long) {
@@ -1595,3 +1648,6 @@ data class CookingTimer(
 ) {
     fun remainingSeconds(now: Long): Int = ((endAtMillis - now + 999) / 1000).toInt().coerceAtLeast(0)
 }
+
+/** The week's still-to-buy cost estimate for "جدول الوجبات". */
+data class PlanCost(val total: Double, val items: Int, val unpriced: Int)

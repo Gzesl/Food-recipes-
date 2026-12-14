@@ -64,6 +64,17 @@ import com.example.domain.NutritionEstimator
 import com.example.domain.PlanDays
 import com.example.domain.ServingScaler
 import com.example.ui.components.DishImage
+import com.example.ui.components.BudgetCard
+import com.example.ui.components.BudgetDialog
+import com.example.domain.ApplianceDetector
+import com.example.domain.QuantityParser
+import com.example.ui.theme.HalalBadgeGreen
+import com.example.ui.theme.WarningAmber
+import androidx.compose.material.icons.filled.Kitchen
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 
 /** "جدول الوجبات": a week of breakfast, lunch and dinner, with one tap to shop for it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,9 +89,24 @@ fun MealPlanScreen(
     onServingsChange: (Long, Int) -> Unit,
     onOpenRecipe: (Long) -> Unit,
     onSendToShopping: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onAddMany: (recipeId: Long, servings: Int, targets: List<Pair<Long, String>>) -> Unit = { _, _, _ -> },
+    planCost: com.example.ui.PlanCost? = null,
+    budget: Double = 0.0,
+    currency: String = "ر.س",
+    calorieTarget: Int = 0,
+    ownedAppliances: Set<String> = emptySet(),
+    onSaveBudget: (Double, String) -> Unit = { _, _ -> },
+    onSaveCalorieTarget: (Int) -> Unit = {},
+    onSaveAppliances: (Set<String>) -> Unit = {}
 ) {
     var picking by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    /** A recipe chosen for "تحضير مسبق", waiting for its days and meals. */
+    var prepping by remember { mutableStateOf<Triple<Long, String, Pair<Long, String>>?>(null) }
+    var prepServings by remember { mutableStateOf(2) }
+    var showBudget by remember { mutableStateOf(false) }
+    var showCalories by remember { mutableStateOf(false) }
+    var showAppliances by remember { mutableStateOf(false) }
     val today = remember { PlanDays.today() }
     val plannedCount = entries.count { it.recipe != null }
 
@@ -138,6 +164,35 @@ fun MealPlanScreen(
                         IconButton(onClick = { onShiftWeek(1) }) { Icon(Icons.Default.ChevronLeft, contentDescription = "الأسبوع التالي") }
                     }
                 }
+                item {
+                    BudgetCard(
+                        budget = budget,
+                        currency = currency,
+                        spent = 0.0,
+                        toBuy = planCost?.total ?: 0.0,
+                        unpriced = planCost?.unpriced ?: 0,
+                        onEditBudget = { showBudget = true },
+                        title = if (planCost == null) "ميزانية الأسبوع" else "تكلفة نواقص الأسبوع (${planCost.items} صنف)"
+                    )
+                }
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilterChip(
+                            selected = calorieTarget > 0,
+                            onClick = { showCalories = true },
+                            leadingIcon = { Icon(Icons.Default.LocalFireDepartment, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(if (calorieTarget > 0) "هدفي $calorieTarget سعرة/يوم" else "هدف السعرات اليومي") },
+                            modifier = Modifier.testTag("calorie_target_chip")
+                        )
+                        FilterChip(
+                            selected = ownedAppliances.isNotEmpty(),
+                            onClick = { showAppliances = true },
+                            leadingIcon = { Icon(Icons.Default.Kitchen, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(if (ownedAppliances.isEmpty()) "أدوات مطبخي" else "أدواتي (${ownedAppliances.size})") },
+                            modifier = Modifier.testTag("appliances_chip")
+                        )
+                    }
+                }
                 items((0..6).map { weekStart + it }, key = { it }) { day ->
                     DayCard(
                         day = day,
@@ -146,7 +201,13 @@ fun MealPlanScreen(
                         onAddSlot = { slot -> picking = day to slot },
                         onRemove = onRemove,
                         onServingsChange = onServingsChange,
-                        onOpenRecipe = onOpenRecipe
+                        onOpenRecipe = onOpenRecipe,
+                        calorieTarget = calorieTarget,
+                        onRepeat = { e ->
+                            val rw = e.recipe ?: return@DayCard
+                            prepServings = e.entry.servings
+                            prepping = Triple(rw.recipe.id, rw.recipe.titleAr, e.entry.epochDay to e.entry.slot)
+                        }
                     )
                 }
             }
@@ -157,11 +218,55 @@ fun MealPlanScreen(
         RecipePickerDialog(
             title = "${PlanDays.dayName(day)} • $slot",
             recipes = recipes,
-            onPick = { r ->
-                onAdd(day, slot, r.data.recipe.id, r.data.recipe.servings.takeIf { it > 0 } ?: 2)
+            ownedAppliances = ownedAppliances,
+            onPick = { r, prep ->
+                val servings = r.data.recipe.servings.takeIf { it > 0 } ?: 2
+                if (prep) {
+                    prepServings = servings
+                    prepping = Triple(r.data.recipe.id, r.data.recipe.titleAr, day to slot)
+                } else {
+                    onAdd(day, slot, r.data.recipe.id, servings)
+                }
                 picking = null
             },
             onDismiss = { picking = null }
+        )
+    }
+
+    prepping?.let { (recipeId, title, from) ->
+        PlanTargetsDialog(
+            title = "تحضير مسبق",
+            subtitle = "$title • اختر الأيام والوجبات",
+            days = (0..6).map { weekStart + it }.filter { it >= today || it == from.first },
+            initialDays = setOf(from.first),
+            initialSlots = setOf(from.second),
+            // Meals that already have this recipe (e.g. the one being repeated) aren't added twice.
+            alreadyPlanned = entries.filter { it.entry.recipeId == recipeId }.map { it.entry.epochDay to it.entry.slot }.toSet(),
+            onConfirm = { targets -> onAddMany(recipeId, prepServings, targets); prepping = null },
+            onDismiss = { prepping = null }
+        )
+    }
+
+    if (showBudget) {
+        BudgetDialog(
+            budget = budget,
+            currency = currency,
+            onSave = { b, c -> onSaveBudget(b, c); showBudget = false },
+            onDismiss = { showBudget = false }
+        )
+    }
+    if (showCalories) {
+        CalorieTargetDialog(
+            current = calorieTarget,
+            onSave = { onSaveCalorieTarget(it); showCalories = false },
+            onDismiss = { showCalories = false }
+        )
+    }
+    if (showAppliances) {
+        AppliancesDialog(
+            owned = ownedAppliances,
+            onSave = { onSaveAppliances(it); showAppliances = false },
+            onDismiss = { showAppliances = false }
         )
     }
 }
@@ -175,14 +280,18 @@ private fun DayCard(
     onAddSlot: (String) -> Unit,
     onRemove: (Long) -> Unit,
     onServingsChange: (Long, Int) -> Unit,
-    onOpenRecipe: (Long) -> Unit
+    onOpenRecipe: (Long) -> Unit,
+    calorieTarget: Int = 0,
+    onRepeat: (MealPlanWithRecipe) -> Unit = {}
 ) {
-    val dayCalories = entries.sumOf { e ->
-        val rw = e.recipe ?: return@sumOf 0
+    // Per person: one serving of each planned meal.
+    val estimates = entries.mapNotNull { e ->
+        val rw = e.recipe ?: return@mapNotNull null
         val base = rw.recipe.servings.takeIf { it > 0 } ?: 2
         NutritionEstimator.estimate(rw.ingredients.map { NutritionEstimator.Item(it.nameAr, it.quantity, it.unit) }, base)
-            ?.caloriesPerServing ?: 0
     }
+    val dayCalories = estimates.sumOf { it.caloriesPerServing }
+    val dayProtein = estimates.sumOf { it.proteinPerServing }
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
@@ -199,8 +308,24 @@ private fun DayCard(
                 )
                 if (dayCalories > 0) {
                     Icon(Icons.Default.LocalFireDepartment, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(16.dp))
-                    Text(" ≈ $dayCalories سعرة للفرد", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        " ≈ $dayCalories" + (if (calorieTarget > 0) " / $calorieTarget" else "") + " سعرة • $dayProtein جم بروتين للفرد",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
+            }
+            if (calorieTarget > 0 && dayCalories > 0) {
+                val ratio = dayCalories.toFloat() / calorieTarget
+                LinearProgressIndicator(
+                    progress = { ratio.coerceIn(0f, 1f) },
+                    color = when {
+                        ratio > 1.1f -> WarningAmber
+                        ratio >= 0.85f -> HalalBadgeGreen
+                        else -> MaterialTheme.colorScheme.secondary
+                    },
+                    modifier = Modifier.fillMaxWidth().height(5.dp)
+                )
             }
             MealSlot.ALL.forEach { slot ->
                 val inSlot = entries.filter { it.entry.slot == slot && it.recipe != null }
@@ -221,7 +346,8 @@ private fun DayCard(
                                 entry = e,
                                 onOpen = { onOpenRecipe(e.entry.recipeId) },
                                 onRemove = { onRemove(e.entry.id) },
-                                onServingsChange = { onServingsChange(e.entry.id, it) }
+                                onServingsChange = { onServingsChange(e.entry.id, it) },
+                                onRepeat = { onRepeat(e) }
                             )
                         }
                         FilterChip(
@@ -242,7 +368,8 @@ private fun PlannedMeal(
     entry: MealPlanWithRecipe,
     onOpen: () -> Unit,
     onRemove: () -> Unit,
-    onServingsChange: (Int) -> Unit
+    onServingsChange: (Int) -> Unit,
+    onRepeat: () -> Unit = {}
 ) {
     val recipe = entry.recipe?.recipe ?: return
     Surface(
@@ -277,6 +404,9 @@ private fun PlannedMeal(
                     )
                 }
             }
+            IconButton(onClick = onRepeat, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Repeat, contentDescription = "تحضير مسبق: تكرار في أيام أخرى", modifier = Modifier.size(16.dp))
+            }
             IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Default.Close, contentDescription = "إزالة من الجدول", modifier = Modifier.size(16.dp))
             }
@@ -284,17 +414,39 @@ private fun PlannedMeal(
     }
 }
 
-/** Search and pick one of the saved recipes. */
+/**
+ * Search and pick one of the saved recipes. Recipes the user's kitchen tools can make, and those
+ * with more ingredients already in the pantry, come first.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RecipePickerDialog(
     title: String,
     recipes: List<RecipeDisplayModel>,
-    onPick: (RecipeDisplayModel) -> Unit,
-    onDismiss: () -> Unit
+    onPick: (RecipeDisplayModel, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    ownedAppliances: Set<String> = emptySet()
 ) {
     var query by remember { mutableStateOf("") }
-    val shown = remember(query, recipes) {
-        recipes.filter { query.isBlank() || it.data.recipe.titleAr.contains(query.trim(), ignoreCase = true) }.take(60)
+    var fitsOnly by remember { mutableStateOf(false) }
+    var prep by remember { mutableStateOf(false) }
+    val missingTools = remember(recipes, ownedAppliances) {
+        recipes.associate { r ->
+            r.data.recipe.id to ApplianceDetector.missing(parseStepsJson(r.data.recipe.stepsJson), ownedAppliances)
+        }
+    }
+    val shown = remember(query, recipes, fitsOnly, missingTools) {
+        recipes
+            .filter { query.isBlank() || it.data.recipe.titleAr.contains(query.trim(), ignoreCase = true) }
+            .filter { !fitsOnly || missingTools[it.data.recipe.id].isNullOrEmpty() }
+            .sortedWith(
+                compareBy<RecipeDisplayModel> { if (missingTools[it.data.recipe.id].isNullOrEmpty()) 0 else 1 }
+                    .thenByDescending { r ->
+                        val m = r.pantryMatch
+                        if (m.totalCount == 0) 0.0 else m.availableCount.toDouble() / m.totalCount
+                    }
+            )
+            .take(60)
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -309,16 +461,29 @@ fun RecipePickerDialog(
                     placeholder = { Text("ابحث في وصفاتك") },
                     modifier = Modifier.fillMaxWidth()
                 )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (ownedAppliances.isNotEmpty()) {
+                        FilterChip(selected = fitsOnly, onClick = { fitsOnly = !fitsOnly }, label = { Text("يناسب أدواتي فقط") })
+                    }
+                    FilterChip(
+                        selected = prep,
+                        onClick = { prep = !prep },
+                        label = { Text("تحضير مسبق لعدة أيام") },
+                        leadingIcon = { Icon(Icons.Default.Repeat, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("picker_meal_prep_chip")
+                    )
+                }
                 if (shown.isEmpty()) {
                     Text("لا توجد وصفات مطابقة", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(shown, key = { it.data.recipe.id }) { r ->
+                        val missing = missingTools[r.data.recipe.id].orEmpty()
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { onPick(r) }
+                                .clickable { onPick(r, prep) }
                                 .padding(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -331,9 +496,10 @@ fun RecipePickerDialog(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(r.data.recipe.titleAr, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "${r.pantryMatch.availableCount} من ${r.pantryMatch.totalCount} متوفر",
+                                    "${r.pantryMatch.availableCount} من ${r.pantryMatch.totalCount} متوفر" +
+                                        if (missing.isNotEmpty()) " • يحتاج ${missing.joinToString("، ") { it.label }}" else "",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (missing.isNotEmpty()) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -346,44 +512,149 @@ fun RecipePickerDialog(
     )
 }
 
-/** From a recipe page: choose the day of the shown week and the meal. */
+/** Choose several days and meals at once ("تحضير مسبق"). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AddToPlanDialog(
-    recipeTitle: String,
-    servings: Int,
-    onConfirm: (epochDay: Long, slot: String) -> Unit,
-    onDismiss: () -> Unit
+fun PlanTargetsDialog(
+    title: String,
+    subtitle: String,
+    days: List<Long>,
+    initialDays: Set<Long>,
+    initialSlots: Set<String>,
+    onConfirm: (List<Pair<Long, String>>) -> Unit,
+    onDismiss: () -> Unit,
+    exclude: Set<Pair<Long, String>> = emptySet(),
+    alreadyPlanned: Set<Pair<Long, String>> = emptySet()
 ) {
     val today = remember { PlanDays.today() }
-    val days = remember(today) { (0..13).map { today + it } }
-    var day by remember { mutableStateOf(today) }
-    var slot by remember { mutableStateOf(MealSlot.LUNCH) }
+    var chosenDays by remember { mutableStateOf(initialDays) }
+    var chosenSlots by remember { mutableStateOf(initialSlots.ifEmpty { setOf(MealSlot.LUNCH) }) }
+    val targets = days.filter { it in chosenDays }
+        .flatMap { d -> MealSlot.ALL.filter { it in chosenSlots }.map { d to it } }
+        .filter { it !in exclude && it !in alreadyPlanned }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("إضافة إلى جدول الوجبات") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("$recipeTitle • ${ServingScaler.format(servings.toDouble())} حصص", style = MaterialTheme.typography.bodyMedium)
-                Text("اليوم", style = MaterialTheme.typography.labelLarge)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium)
+                Text("الأيام", style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     days.forEach { d ->
                         FilterChip(
-                            selected = d == day,
-                            onClick = { day = d },
+                            selected = d in chosenDays,
+                            onClick = { chosenDays = if (d in chosenDays) chosenDays - d else chosenDays + d },
                             label = { Text(if (d == today) "اليوم" else "${PlanDays.dayName(d)} ${PlanDays.shortDate(d)}") }
                         )
                     }
                 }
-                Text("الوجبة", style = MaterialTheme.typography.labelLarge)
+                Text("الوجبات", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MealSlot.ALL.forEach { s ->
-                        FilterChip(selected = s == slot, onClick = { slot = s }, label = { Text(s) })
+                    MealSlot.ALL.forEach { slotName ->
+                        FilterChip(
+                            selected = slotName in chosenSlots,
+                            onClick = { chosenSlots = if (slotName in chosenSlots) chosenSlots - slotName else chosenSlots + slotName },
+                            label = { Text(slotName) }
+                        )
+                    }
+                }
+                if (targets.size > 1) {
+                    Text(
+                        "ستُضاف إلى ${targets.size} وجبات، وتُجمع مقاديرها في المقاضي مرة واحدة.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(targets) }, enabled = targets.isNotEmpty(), modifier = Modifier.testTag("plan_targets_confirm")) {
+                Text(if (targets.size > 1) "إضافة (${targets.size})" else "إضافة")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@Composable
+private fun CalorieTargetDialog(current: Int, onSave: (Int) -> Unit, onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf(if (current > 0) current.toString() else "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("هدف السعرات اليومي") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("سعرة حرارية للفرد في اليوم") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1600, 2000, 2500).forEach { v ->
+                        FilterChip(selected = text == v.toString(), onClick = { text = v.toString() }, label = { Text("$v") })
+                    }
+                }
+                Text(
+                    "السعرات في الجدول تقديرية من المكونات، لحصة واحدة من كل وجبة. اتركه فارغاً لإخفاء الهدف.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = { Button(onClick = { onSave(QuantityParser.parse(text)?.toInt() ?: 0) }) { Text("حفظ") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AppliancesDialog(owned: Set<String>, onSave: (Set<String>) -> Unit, onDismiss: () -> Unit) {
+    var chosen by remember { mutableStateOf(owned) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("أدوات مطبخي") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "اختر ما عندك، فتظهر أولاً عند اختيار الوجبات الوصفات التي لا تحتاج أداة غير متوفرة. الموقد والقدور العادية مفترضة دائماً.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ApplianceDetector.ALL.forEach { a ->
+                        FilterChip(
+                            selected = a.id in chosen,
+                            onClick = { chosen = if (a.id in chosen) chosen - a.id else chosen + a.id },
+                            label = { Text(a.label) }
+                        )
                     }
                 }
             }
         },
-        confirmButton = { Button(onClick = { onConfirm(day, slot) }) { Text("إضافة") } },
+        confirmButton = { Button(onClick = { onSave(chosen) }) { Text("حفظ") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+/** From a recipe page: choose one or more days and meals (several = "تحضير مسبق"). */
+@Composable
+fun AddToPlanDialog(
+    recipeTitle: String,
+    servings: Int,
+    onConfirm: (List<Pair<Long, String>>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val today = remember { PlanDays.today() }
+    PlanTargetsDialog(
+        title = "إضافة إلى جدول الوجبات",
+        subtitle = "$recipeTitle • ${ServingScaler.format(servings.toDouble())} حصص • اختر يوماً أو أكثر للتحضير المسبق",
+        days = (0..13).map { today + it },
+        initialDays = setOf(today),
+        initialSlots = setOf(MealSlot.LUNCH),
+        onConfirm = onConfirm,
+        onDismiss = onDismiss
     )
 }

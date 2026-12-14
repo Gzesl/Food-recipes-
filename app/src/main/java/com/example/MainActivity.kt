@@ -192,6 +192,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
     val shoppingItems by viewModel.shoppingItems.collectAsStateWithLifecycle()
     val pendingShoppingCount by viewModel.pendingShoppingCount.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val priceMemory by viewModel.priceMemory.collectAsStateWithLifecycle()
+    val planCost by viewModel.planCost.collectAsStateWithLifecycle()
     val extractionState by viewModel.extractionState.collectAsStateWithLifecycle()
     val bulkImportState by viewModel.bulkImportState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
@@ -516,7 +518,12 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onTogglePurchased = viewModel::toggleShoppingPurchased,
                         onAddManualItem = viewModel::addManualShoppingItem,
                         onDeleteItem = viewModel::deleteShoppingItem,
-                        onClearPurchased = viewModel::clearPurchasedShopping
+                        onClearPurchased = viewModel::clearPurchasedShopping,
+                        budget = settings.weeklyBudget,
+                        currency = settings.currency,
+                        priceMemory = priceMemory,
+                        onSetPrice = viewModel::setShoppingPrice,
+                        onSaveBudget = viewModel::saveBudget
                     )
                 }
 
@@ -671,7 +678,16 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                         onServingsChange = viewModel::setMealPlanServings,
                         onOpenRecipe = { id -> navController.navigate(Routes.recipeDetail(id)) },
                         onSendToShopping = viewModel::addMealPlanMissingToShopping,
-                        onBack = { navController.popBackStack() }
+                        onBack = { navController.popBackStack() },
+                        onAddMany = viewModel::addToMealPlanMany,
+                        planCost = planCost,
+                        budget = settings.weeklyBudget,
+                        currency = settings.currency,
+                        calorieTarget = settings.dailyCalorieTarget,
+                        ownedAppliances = settings.ownedAppliances,
+                        onSaveBudget = viewModel::saveBudget,
+                        onSaveCalorieTarget = viewModel::saveDailyCalorieTarget,
+                        onSaveAppliances = viewModel::saveOwnedAppliances
                     )
                 }
             }
@@ -691,8 +707,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
         AddToPlanDialog(
             recipeTitle = title,
             servings = chosen,
-            onConfirm = { day, slot ->
-                viewModel.addToMealPlan(day, slot, id, chosen)
+            onConfirm = { targets ->
+                viewModel.addToMealPlanMany(id, chosen, targets)
                 addToPlanRecipe = null
             },
             onDismiss = { addToPlanRecipe = null }

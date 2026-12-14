@@ -127,7 +127,9 @@ data class ShoppingItemEntity(
     val recipeTitleAr: String = "",
     val isPurchased: Boolean = false,
     val halalNote: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** The price the user typed for this line; 0 = not set (an estimate is shown instead). */
+    @ColumnInfo(defaultValue = "0") val price: Double = 0.0
 )
 
 object PantryStatus {

@@ -155,6 +155,9 @@ interface ShoppingDao {
     @Query("DELETE FROM shopping_items WHERE id = :id")
     suspend fun deleteShoppingItemById(id: Long)
 
+    @Query("UPDATE shopping_items SET price = :price WHERE id = :id")
+    suspend fun setPrice(id: Long, price: Double)
+
     @Query("DELETE FROM shopping_items WHERE isPurchased = 1")
     suspend fun clearPurchased()
 

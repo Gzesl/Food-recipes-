@@ -31,7 +31,14 @@ data class AppSettings(
     val notifiedTag: String = "",
     val notificationPermissionAsked: Boolean = false,
     /** Optional video extractor server (cobalt-compatible, or a URL with {url} in it). */
-    val videoExtractorEndpoint: String = ""
+    val videoExtractorEndpoint: String = "",
+    /** Weekly grocery budget for "ميزانية المقاضي"; 0 = not set. */
+    val weeklyBudget: Double = 0.0,
+    val currency: String = "ر.س",
+    /** Daily calorie target per person shown in "جدول الوجبات"; 0 = not set. */
+    val dailyCalorieTarget: Int = 0,
+    /** Kitchen tools the user has (ApplianceDetector ids); empty = not set, no filtering. */
+    val ownedAppliances: Set<String> = emptySet()
 ) {
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -77,6 +84,11 @@ class SettingsStore(private val context: Context) {
         val CUSTOM_CATALOG = stringPreferencesKey("custom_catalog_items_v1")
         val VIDEO_EXTRACTOR_ENDPOINT = stringPreferencesKey("video_extractor_endpoint")
         val SHARED_MEDIA_INDEX = stringPreferencesKey("shared_media_index_v1")
+        val WEEKLY_BUDGET = stringPreferencesKey("weekly_budget")
+        val CURRENCY = stringPreferencesKey("currency")
+        val DAILY_CALORIES = intPreferencesKey("daily_calorie_target")
+        val APPLIANCES = stringSetPreferencesKey("owned_appliances")
+        val PRICE_MEMORY = stringPreferencesKey("price_memory_v1")
     }
 
     /** "ملف ذائقتك", kept only on this device. */
@@ -173,8 +185,54 @@ class SettingsStore(private val context: Context) {
             latestKnownTag = prefs[Keys.LATEST_KNOWN_TAG] ?: "",
             notifiedTag = prefs[Keys.NOTIFIED_TAG] ?: "",
             notificationPermissionAsked = prefs[Keys.NOTIFICATION_PERMISSION_ASKED] ?: false,
-            videoExtractorEndpoint = prefs[Keys.VIDEO_EXTRACTOR_ENDPOINT] ?: ""
+            videoExtractorEndpoint = prefs[Keys.VIDEO_EXTRACTOR_ENDPOINT] ?: "",
+            weeklyBudget = prefs[Keys.WEEKLY_BUDGET]?.toDoubleOrNull() ?: 0.0,
+            currency = prefs[Keys.CURRENCY]?.takeIf { it.isNotBlank() } ?: "ر.س",
+            dailyCalorieTarget = prefs[Keys.DAILY_CALORIES] ?: 0,
+            ownedAppliances = prefs[Keys.APPLIANCES] ?: emptySet()
         )
+    }
+
+    suspend fun saveBudget(weekly: Double, currency: String) {
+        context.dataStore.edit {
+            it[Keys.WEEKLY_BUDGET] = weekly.coerceAtLeast(0.0).toString()
+            it[Keys.CURRENCY] = currency.trim().ifBlank { "ر.س" }.take(8)
+        }
+    }
+
+    suspend fun saveDailyCalorieTarget(kcal: Int) {
+        context.dataStore.edit { it[Keys.DAILY_CALORIES] = kcal.coerceIn(0, 10_000) }
+    }
+
+    suspend fun saveOwnedAppliances(ids: Set<String>) {
+        context.dataStore.edit { it[Keys.APPLIANCES] = ids }
+    }
+
+    /** Prices the user typed, per item key, reused as the default next time. */
+    val priceMemoryFlow: Flow<Map<String, com.example.domain.PriceEstimator.Remembered>> =
+        context.dataStore.data.map { decodePrices(it[Keys.PRICE_MEMORY]) }
+
+    suspend fun rememberPrice(key: String, remembered: com.example.domain.PriceEstimator.Remembered) {
+        context.dataStore.edit { prefs ->
+            val map = decodePrices(prefs[Keys.PRICE_MEMORY]).toMutableMap()
+            map[key] = remembered
+            prefs[Keys.PRICE_MEMORY] = JSONObject().apply {
+                map.entries.toList().takeLast(400).forEach { (k, v) ->
+                    put(k, JSONObject().put("u", v.unit).put("p", v.pricePerUnit))
+                }
+            }.toString()
+        }
+    }
+
+    private fun decodePrices(text: String?): Map<String, com.example.domain.PriceEstimator.Remembered> {
+        if (text.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val o = JSONObject(text)
+            o.keys().asSequence().associateWith { k ->
+                val v = o.getJSONObject(k)
+                com.example.domain.PriceEstimator.Remembered(v.getString("u"), v.getDouble("p"))
+            }
+        }.getOrDefault(emptyMap())
     }
 
     suspend fun getSnapshot(): AppSettings = settingsFlow.first()

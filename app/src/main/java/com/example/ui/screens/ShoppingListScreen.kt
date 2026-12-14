@@ -49,6 +49,11 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ShoppingItemEntity
 import com.example.domain.IngredientNormalizer
+import com.example.domain.PriceEstimator
+import com.example.ui.components.BudgetCard
+import com.example.ui.components.BudgetDialog
+import com.example.ui.components.PriceChip
+import com.example.ui.components.PriceDialog
 import com.example.ui.theme.HalalBadgeBg
 import com.example.ui.theme.HalalBadgeGreen
 
@@ -59,9 +64,22 @@ fun ShoppingListScreen(
     onAddManualItem: (String, Double, String) -> Unit,
     onDeleteItem: (Long) -> Unit,
     onClearPurchased: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    budget: Double = 0.0,
+    currency: String = "ر.س",
+    priceMemory: Map<String, PriceEstimator.Remembered> = emptyMap(),
+    onSetPrice: (ShoppingItemEntity, Double) -> Unit = { _, _ -> },
+    onSaveBudget: (Double, String) -> Unit = { _, _ -> }
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
+    var showBudgetDialog by remember { mutableStateOf(false) }
+    var pricing by remember { mutableStateOf<ShoppingItemEntity?>(null) }
+
+    // A typed price wins; otherwise the remembered or default estimate.
+    val estimates = remember(items, priceMemory) {
+        items.associate { it.id to PriceEstimator.estimate(it.normalizedKey, it.nameAr, it.quantity, it.unit, priceMemory) }
+    }
+    fun lineCost(item: ShoppingItemEntity): Double? = if (item.price > 0) item.price else estimates[item.id]
 
     val pendingItems = remember(items) { items.filter { !it.isPurchased } }
     val purchasedItems = remember(items) { items.filter { it.isPurchased } }
@@ -127,6 +145,20 @@ fun ShoppingListScreen(
                     }
                 }
 
+                if (items.isNotEmpty() || budget > 0) {
+                    item {
+                        val pending = items.filter { !it.isPurchased }
+                        BudgetCard(
+                            budget = budget,
+                            currency = currency,
+                            spent = items.filter { it.isPurchased }.sumOf { lineCost(it) ?: 0.0 },
+                            toBuy = pending.sumOf { lineCost(it) ?: 0.0 },
+                            unpriced = pending.count { lineCost(it) == null },
+                            onEditBudget = { showBudgetDialog = true }
+                        )
+                    }
+                }
+
                 if (items.isEmpty()) {
                     item {
                         Surface(
@@ -173,7 +205,10 @@ fun ShoppingListScreen(
                             ShoppingItemCard(
                                 item = item,
                                 onTogglePurchased = { onTogglePurchased(item) },
-                                onDelete = { onDeleteItem(item.id) }
+                                onDelete = { onDeleteItem(item.id) },
+                                estimate = estimates[item.id],
+                                currency = currency,
+                                onEditPrice = { pricing = item }
                             )
                         }
                     }
@@ -210,13 +245,36 @@ fun ShoppingListScreen(
                             ShoppingItemCard(
                                 item = item,
                                 onTogglePurchased = { onTogglePurchased(item) },
-                                onDelete = { onDeleteItem(item.id) }
+                                onDelete = { onDeleteItem(item.id) },
+                                estimate = estimates[item.id],
+                                currency = currency,
+                                onEditPrice = { pricing = item }
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showBudgetDialog) {
+        BudgetDialog(
+            budget = budget,
+            currency = currency,
+            onSave = { amount, cur -> onSaveBudget(amount, cur); showBudgetDialog = false },
+            onDismiss = { showBudgetDialog = false }
+        )
+    }
+    pricing?.let { item ->
+        PriceDialog(
+            itemName = item.nameAr,
+            amountLabel = "${IngredientNormalizer.formatQuantity(item.quantity)} ${item.unit}",
+            current = item.price,
+            estimate = estimates[item.id],
+            currency = currency,
+            onSave = { onSetPrice(item, it); pricing = null },
+            onDismiss = { pricing = null }
+        )
     }
 
     if (showAddDialog) {
@@ -234,7 +292,10 @@ fun ShoppingListScreen(
 private fun ShoppingItemCard(
     item: ShoppingItemEntity,
     onTogglePurchased: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    estimate: Double?,
+    currency: String,
+    onEditPrice: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -265,6 +326,7 @@ private fun ShoppingItemCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                PriceChip(typed = item.price, estimate = estimate, currency = currency, onClick = onEditPrice)
                 if (item.halalNote.isNotBlank()) {
                     Surface(color = HalalBadgeBg, shape = RoundedCornerShape(6.dp)) {
                         Text(
