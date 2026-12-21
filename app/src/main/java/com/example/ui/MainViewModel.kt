@@ -760,8 +760,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val isExtracting: Boolean get() = extractionJob?.isActive == true
 
-    fun extractSingleRecipe(inputTextOrUrl: String, mediaUris: List<Uri>) {
-        if (inputTextOrUrl.isBlank() && mediaUris.isEmpty()) {
+    fun extractSingleRecipe(inputTextOrUrl: String, mediaUris: List<Uri>, pastedCaption: String = "") {
+        if (inputTextOrUrl.isBlank() && mediaUris.isEmpty() && pastedCaption.isBlank()) {
             _extractionState.value = ExtractionUiState.Error("يرجى إدخال رابط فيديو أو نص الوصفة أو إرفاق ملف.")
             return
         }
@@ -769,6 +769,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _extractionState.value = ExtractionUiState.Extracting(
             if (mediaUris.isNotEmpty()) {
                 "جاري تجهيز الفيديو/الصور…"
+            } else if (pastedCaption.isNotBlank()) {
+                "جاري قراءة الكابشن الملصوق…"
             } else {
                 "جاري جلب بيانات الرابط وقراءة الوصفة بالذكاء الاصطناعي..."
             }
@@ -776,7 +778,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         extractionJob = viewModelScope.launch {
             val job = coroutineContext[Job]
             try {
-                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris) { step ->
+                val id = repository.extractAndSaveSingleRecipe(inputTextOrUrl, mediaUris, pastedCaption = pastedCaption) { step ->
                     // Progress can arrive from upload threads; ignore it once cancelled.
                     if (job?.isActive == true && extractionJob === job) {
                         _extractionState.value = ExtractionUiState.Extracting(step.message, step.fraction)

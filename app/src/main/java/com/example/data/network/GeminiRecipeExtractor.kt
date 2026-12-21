@@ -5,6 +5,7 @@ import com.example.data.local.RecipeEntity
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.media.MediaAttachment
 import com.example.data.preferences.AppSettings
+import com.example.domain.CaptionParser
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientNormalizer
 import com.example.domain.RecipeQualityCheck
@@ -73,7 +74,8 @@ class GeminiRecipeExtractor(
         rawText: String,
         linkContext: FetchedLinkContext?,
         mediaAttachments: List<MediaAttachment> = emptyList(),
-        sourcePostId: String = ""
+        sourcePostId: String = "",
+        pastedCaption: String = ""
     ): ExtractedRecipeResult = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
@@ -81,6 +83,14 @@ class GeminiRecipeExtractor(
 
         val combinedText = buildString {
             if (linkContext != null) appendLine(linkContext.toPromptSummary())
+            if (pastedCaption.isNotBlank()) {
+                appendLine(
+                    "نص الكابشن أو التعليق الذي لصقه المستخدم (هو المصدر الأساسي للوصفة): " +
+                        "انقل كل مكون بمقداره ووحدته كما وردت تماماً، ولا تجعل isEstimated = true إلا لمكون لم يُذكر له مقدار في النص، " +
+                        "ولا تضف مكونات غير مذكورة. حافظ على أقسام المكونات كما في النص وترجم عنوان كل قسم إلى العربية في الحقل section."
+                )
+                appendLine(pastedCaption.trim().take(12000))
+            }
             if (rawText.isNotBlank()) appendLine("النص أو الرابط المدخل:\n$rawText")
             if (mediaAttachments.any { it.hasSound }) {
                 appendLine(
@@ -477,7 +487,7 @@ ${if (pantry.isNotEmpty()) "- مخزون المستخدم الحالي: ${pantry
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
         }
         val ingText = ingredients.sortedBy { it.sortOrder }.joinToString("\n") {
-            "- ${it.nameAr}: ${IngredientNormalizer.formatQuantity(it.quantity)} ${it.unit}" + if (it.isEstimated) " (تقديري)" else ""
+            (if (it.section.isNotBlank()) "[${it.section}] " else "") + "- ${it.nameAr}: ${IngredientNormalizer.formatQuantity(it.quantity)} ${it.unit}" + if (it.isEstimated) " (تقديري)" else ""
         }.ifBlank { "(لا توجد مكونات)" }
         val stepText = steps.mapIndexed { i, st -> "${i + 1}. $st" }.joinToString("\n").ifBlank { "(لا توجد خطوات)" }
         val prompt = """
@@ -496,6 +506,7 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
 - أعد كتابة الوصفة كاملة: المكونات الحالية تبقى بمقاديرها (صحح الإملاء وادمج المكرر فقط)، ولا تحذف مكوناً حقيقياً.
 - أضف فقط المكونات الناقصة التي تذكرها الخطوات أو لا يقوم الطبق بدونها (مثل زيت القلي أو مكونات الصلصة أو التغليف أو الحشوة)، وضع لكل مكون مضاف `isAdded = true` و`isEstimated = true` مع مقدار معقول لعدد الحصص. لا تضف بهارات أو إضافات اختيارية للتزيين أو «لتحسين النكهة».
 - إذا تكرر مكون في القائمة الحالية (مثل "زيت للقلي" و"زيت ساخن"، أو "بابريكا" و"بابريكا مدخنة") فادمجه في سطر واحد بمجموع المقدار، واحذف من الأسماء المرحلة أو الغرض ("للتغطية"، "للدجاج"، "للصوص").
+- إذا كانت المكونات مقسمة إلى أقسام (مكتوبة بين قوسين مربعين) فأبقِ كل مكون في قسمه في الحقل `section`، وضع المكون المضاف في القسم الأنسب. إن لم تكن هناك أقسام فاترك `section` فارغاً.
 - كل مكون في القائمة يجب أن يُستخدم في خطوة، وكل مكون في الخطوات يجب أن يكون في القائمة.
 - أكمل الخطوات الناقصة ورتّبها ترتيباً منطقياً (التحضير، الحشو أو التتبيل، التغليف، الطبخ، الصلصة، الدمج، التقديم). كل خطوة جديدة أو مُعادة الصياغة بمعلومة جديدة تأخذ `isAdded = true`، والخطوات الأصلية `isAdded = false` مع إبقاء معناها.
 - اذكر المدد ودرجات الحرارة المعتادة في الخطوات المضافة فقط إذا كانت ضرورية، بأرقام واضحة.
@@ -516,6 +527,7 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
                             put("unit", JSONObject().put("type", "STRING"))
                             put("isEstimated", JSONObject().put("type", "BOOLEAN"))
                             put("isAdded", JSONObject().put("type", "BOOLEAN"))
+                            put("section", JSONObject().put("type", "STRING"))
                         })
                         put("required", JSONArray(listOf("nameAr", "quantity", "unit", "isEstimated", "isAdded")))
                     })
@@ -561,7 +573,8 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
                 unit = IngredientNormalizer.normalizeUnit(o.optString("unit", "حبة")),
                 isEstimated = o.optBoolean("isEstimated", false),
                 isAdded = o.optBoolean("isAdded", false),
-                halalNote = sanitized.halalNote
+                halalNote = sanitized.halalNote,
+                section = cleanSection(o.optString("section", ""))
             )
         }
         val outSteps = mutableListOf<Pair<String, Boolean>>()
@@ -796,6 +809,13 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
         }
     }
 
+    /** A section title from the model, translated when it came back in English. */
+    private fun cleanSection(raw: String): String {
+        val t = raw.trim().trim(':', '-', '•', '*').trim()
+        if (t.isBlank()) return ""
+        return CaptionParser.translateSection(t).take(40)
+    }
+
     private fun parseRecipeJson(
         json: JSONObject,
         defaultPlatform: String,
@@ -886,7 +906,8 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
                     unit = unit,
                     isEstimated = isEst,
                     halalNote = sanitized.halalNote,
-                    sortOrder = i
+                    sortOrder = i,
+                    section = cleanSection(obj.optString("section", ""))
                 )
             )
         }
@@ -1104,6 +1125,10 @@ ${if (sourceText.isNotBlank()) "\nنص مقروء من مصدر الوصفة (ل
                     put("unit", JSONObject().put("type", "STRING"))
                     put("isEstimated", JSONObject().put("type", "BOOLEAN"))
                     put("halalNote", JSONObject().put("type", "STRING"))
+                    put("section", JSONObject().apply {
+                        put("type", "STRING")
+                        put("description", "عنوان قسم المكون بالعربية إذا قسّم المصدر المكونات (مثل: الدجاج، الصلصة، بهارات الصلصة)، وإلا فارغ")
+                    })
                 })
                 put("required", JSONArray(listOf("nameAr", "quantity", "unit", "isEstimated")))
             })
@@ -1198,7 +1223,8 @@ data class CompletedIngredient(
     val unit: String,
     val isEstimated: Boolean,
     val isAdded: Boolean,
-    val halalNote: String
+    val halalNote: String,
+    val section: String = ""
 )
 
 /** The result of "تحسين وتكميل الوصفة": steps carry whether they were added or reworded. */

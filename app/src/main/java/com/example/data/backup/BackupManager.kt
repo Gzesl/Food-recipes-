@@ -83,6 +83,7 @@ class BackupManager(
                                     put("quantity", ing.quantity)
                                     put("unit", ing.unit)
                                     put("isEstimated", ing.isEstimated)
+                                    if (ing.section.isNotBlank()) put("section", ing.section)
                                     put("halalNote", ing.halalNote)
                                 })
                             }
@@ -189,7 +190,8 @@ class BackupManager(
                         unit = IngredientNormalizer.normalizeUnit(ingObj.optString("unit", "حبة")),
                         isEstimated = ingObj.optBoolean("isEstimated", false),
                         halalNote = sanitized.halalNote,
-                        sortOrder = j
+                        sortOrder = j,
+                        section = ingObj.optString("section", "")
                     )
                 )
             }

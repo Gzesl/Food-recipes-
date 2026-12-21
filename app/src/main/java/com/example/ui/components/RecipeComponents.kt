@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
@@ -186,12 +188,14 @@ fun AddRecipeBottomSheet(
     hasApiKey: Boolean,
     extractionState: ExtractionUiState,
     onDismiss: () -> Unit,
-    onExtract: (String, List<Uri>) -> Unit,
+    onExtract: (String, List<Uri>, String) -> Unit,
     onCancelExtraction: () -> Unit,
     onNavigateToSettings: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var inputText by remember(initialText) { mutableStateOf(initialText) }
+    // Optional caption/comment text: when given, the recipe is read from it and the link is only the source.
+    var captionText by remember(initialText) { mutableStateOf("") }
     val selectedUris = remember(initialMediaUris) {
         mutableStateListOf<Uri>().apply { addAll(initialMediaUris) }
     }
@@ -230,7 +234,8 @@ fun AddRecipeBottomSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
@@ -316,6 +321,39 @@ fun AddRecipeBottomSheet(
                     .testTag("extract_recipe_input")
             )
 
+            OutlinedTextField(
+                value = captionText,
+                onValueChange = { captionText = it },
+                label = { Text("لصق الكابشن أو التعليق (اختياري)") },
+                placeholder = { Text("انسخ نص المنشور أو التعليق الذي فيه المقادير والخطوات") },
+                supportingText = {
+                    Text(
+                        if (captionText.isBlank()) {
+                            "إذا لصقت النص هنا تُقرأ الوصفة منه مباشرة بمقاديره وأقسامه، ويُحفظ الرابط كمصدر فقط."
+                        } else {
+                            "ستُقرأ الوصفة من هذا النص، والرابط أعلاه يُحفظ كمصدر فقط."
+                        }
+                    )
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = {
+                            clipboard.getText()?.text?.takeIf { it.isNotBlank() }?.let { clip ->
+                                captionText = if (captionText.isBlank()) clip else "$captionText\n$clip"
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = "لصق الكابشن من الحافظة")
+                    }
+                },
+                minLines = 3,
+                maxLines = 10,
+                enabled = !isLoading,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("extract_caption_input")
+            )
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -372,8 +410,9 @@ fun AddRecipeBottomSheet(
                             imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         },
                         onPasteText = {
+                            // The blocked link stays the source; the pasted text becomes the recipe.
                             clipboard.getText()?.text?.takeIf { it.isNotBlank() }?.let { clip ->
-                                inputText = if (inputText.isBlank()) clip else "$inputText\n$clip"
+                                captionText = if (captionText.isBlank()) clip else "$captionText\n$clip"
                             }
                         },
                         onOpenPost = {
@@ -403,8 +442,8 @@ fun AddRecipeBottomSheet(
             }
 
             Button(
-                onClick = { onExtract(inputText, selectedUris.toList()) },
-                enabled = !isLoading && (inputText.isNotBlank() || selectedUris.isNotEmpty()),
+                onClick = { onExtract(inputText, selectedUris.toList(), captionText) },
+                enabled = !isLoading && (inputText.isNotBlank() || selectedUris.isNotEmpty() || captionText.isNotBlank()),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp)

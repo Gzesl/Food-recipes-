@@ -284,38 +284,54 @@ private fun IngredientsPage(
             ServingsStepper(servings = current, baseServings = baseServings, onChange = onServingsChange, large = true)
             Spacer(Modifier.height(4.dp))
         }
-        itemsIndexed(ingredients, key = { _, p -> p.first }) { _, (id, ing) ->
-            val isChecked = id in checked
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (isChecked) HalalBadgeGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, if (isChecked) HalalBadgeGreen.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth().clickable { onToggle(id) }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        if (isChecked) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                        contentDescription = null,
-                        tint = if (isChecked) HalalBadgeGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(28.dp)
-                    )
+        // Same groups as the recipe page ("الدجاج", "الصلصة"…), each with its own header.
+        val groups = ingredients.groupBy { it.second.section.trim() }
+        val showHeaders = groups.keys.any { it.isNotBlank() }
+        groups.entries.forEachIndexed { gi, (sectionName, groupItems) ->
+            if (showHeaders) {
+                item(key = "cook_section_$gi") {
                     Text(
-                        text = ing.nameAr,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isChecked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "${ServingScaler.format(ServingScaler.scale(ing.quantity, factor, ing.unit))} ${ing.unit}",
-                        fontSize = 20.sp,
+                        text = sectionName.ifBlank { "مكونات أخرى" },
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 8.dp)
                     )
+                }
+            }
+            itemsIndexed(groupItems, key = { _, p -> p.first }) { _, (id, ing) ->
+                val isChecked = id in checked
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isChecked) HalalBadgeGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, if (isChecked) HalalBadgeGreen.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth().clickable { onToggle(id) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            if (isChecked) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = if (isChecked) HalalBadgeGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = ing.nameAr,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isChecked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${ServingScaler.format(ServingScaler.scale(ing.quantity, factor, ing.unit))} ${ing.unit}",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
         }

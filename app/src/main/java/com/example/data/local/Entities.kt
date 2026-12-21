@@ -87,7 +87,9 @@ data class RecipeIngredientEntity(
     val unit: String,
     val isEstimated: Boolean = false,
     val halalNote: String = "",
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    /** The group the source listed it under ("الدجاج", "المكرونة والصلصة"); empty = no groups. */
+    @ColumnInfo(defaultValue = "''") val section: String = ""
 )
 
 data class RecipeWithIngredients(

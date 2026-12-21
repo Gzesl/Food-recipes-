@@ -707,21 +707,35 @@ fun RecipeDetailScreen(
                     }
                 }
 
-                itemsIndexed(detail.pantryMatch.ingredientMatches, key = { _, m -> m.ingredient.id }) { _, match ->
-                    IngredientMatchRow(
-                        match = match,
-                        factor = factor,
-                        verified = verified,
-                        notInSteps = !verified && match.ingredient.nameAr in unusedNames,
-                        onEdit = { editingIngredient = match.ingredient },
-                        onAddToShopping = {
-                            onAddSingleIngredientToShopping(
-                                match.ingredient,
-                                ServingScaler.friendlyRound(scaledNeed(match, factor), match.ingredient.unit),
-                                recipe.titleAr
+                // Ingredients keep the groups the source used ("الدجاج", "الصلصة"…), each under its own header.
+                val ingredientGroups = detail.pantryMatch.ingredientMatches.groupBy { it.ingredient.section.trim() }
+                val showGroupHeaders = ingredientGroups.keys.any { it.isNotBlank() }
+                ingredientGroups.entries.forEachIndexed { groupIndex, (sectionName, groupMatches) ->
+                    if (showGroupHeaders) {
+                        item(key = "ingredient_section_$groupIndex") {
+                            IngredientSectionHeader(
+                                title = sectionName.ifBlank { "مكونات أخرى" },
+                                count = groupMatches.size,
+                                availableCount = groupMatches.count { it.level == StockMatchLevel.AVAILABLE }
                             )
                         }
-                    )
+                    }
+                    itemsIndexed(groupMatches, key = { _, m -> m.ingredient.id }) { _, match ->
+                        IngredientMatchRow(
+                            match = match,
+                            factor = factor,
+                            verified = verified,
+                            notInSteps = !verified && match.ingredient.nameAr in unusedNames,
+                            onEdit = { editingIngredient = match.ingredient },
+                            onAddToShopping = {
+                                onAddSingleIngredientToShopping(
+                                    match.ingredient,
+                                    ServingScaler.friendlyRound(scaledNeed(match, factor), match.ingredient.unit),
+                                    recipe.titleAr
+                                )
+                            }
+                        )
+                    }
                 }
 
                 item {
@@ -1567,4 +1581,35 @@ fun CompletionPreviewDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
+}
+
+@Composable
+private fun IngredientSectionHeader(title: String, count: Int, availableCount: Int) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(18.dp)
+                .clip(RoundedCornerShape(50))
+                .background(MaterialTheme.colorScheme.primary)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "$availableCount من $count متوفر",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
 }

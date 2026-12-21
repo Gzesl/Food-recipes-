@@ -119,7 +119,8 @@ object IngredientConsolidator {
         val groups = LinkedHashMap<String, MutableList<RecipeIngredientEntity>>()
         for (ing in ingredients) {
             if (ing.nameAr.isBlank()) continue
-            groups.getOrPut(mergeKey(ing.nameAr)) { mutableListOf() } += ing
+            // Rows are merged within their own group ("الدجاج", "الصلصة"), never across groups.
+            groups.getOrPut(ing.section.trim() + "|" + mergeKey(ing.nameAr)) { mutableListOf() } += ing
         }
         return groups.values.map { group -> mergeGroup(group) }
     }

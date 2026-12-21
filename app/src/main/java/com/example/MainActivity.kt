@@ -727,8 +727,8 @@ fun WasfatiRootApp(viewModel: MainViewModel) {
                 // A running extraction continues in the background.
                 if (extractionState !is ExtractionUiState.Extracting) viewModel.resetExtractionState()
             },
-            onExtract = { text, uris ->
-                viewModel.extractSingleRecipe(text, uris)
+            onExtract = { text, uris, caption ->
+                viewModel.extractSingleRecipe(text, uris, caption)
             },
             onCancelExtraction = viewModel::cancelExtraction,
             onNavigateToSettings = {

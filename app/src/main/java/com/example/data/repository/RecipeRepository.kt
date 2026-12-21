@@ -15,6 +15,7 @@ import com.example.data.importer.TelegramParseSummary
 import com.example.data.local.AppDatabase
 import com.example.data.local.PantryItemEntity
 import com.example.data.local.PantryStatus
+import com.example.data.local.RecipeEntity
 import com.example.data.local.RecipeIngredientEntity
 import com.example.data.local.RecipeWithIngredients
 import com.example.data.local.ShoppingItemEntity
@@ -46,6 +47,7 @@ import com.example.data.network.WebVideoSniffer
 import com.example.data.network.TelegramPostInput
 import com.example.data.preferences.SettingsStore
 import com.example.domain.BuiltInSuggestions
+import com.example.domain.CaptionParser
 import com.example.domain.HalalSanitizer
 import com.example.domain.IngredientCatalog
 import com.example.domain.TasteEvent
@@ -164,8 +166,13 @@ class RecipeRepository(private val context: Context) {
         sourcePostId: String = "",
         keepMedia: Boolean = true,
         autoDownloadVideo: Boolean = true,
+        pastedCaption: String = "",
         onProgress: (ExtractionProgress) -> Unit = {}
     ): Long {
+        // A pasted caption is the recipe itself: the link is only kept as its source.
+        if (pastedCaption.isNotBlank() && mediaUris.isEmpty()) {
+            return extractFromCaption(pastedCaption, inputTextOrUrl, sourcePostId, onProgress)
+        }
         val share = if (mediaUris.isEmpty()) PreparedShare(emptyList()) else sharedIntake.prepare(mediaUris)
         try {
             // The same video shared again (from a Telegram bot or a downloader) opens the saved recipe.
@@ -176,7 +183,7 @@ class RecipeRepository(private val context: Context) {
                 val known = settingsStore.recipeForSharedMedia(fingerprint)
                 if (known != null && recipeDao.getRecipeById(known) != null) return known
             }
-            val id = extractAndSave(inputTextOrUrl, share.uris, sourcePostId, keepMedia, autoDownloadVideo, onProgress)
+            val id = extractAndSave(inputTextOrUrl, share.uris, sourcePostId, keepMedia, autoDownloadVideo, pastedCaption, onProgress)
             if (fingerprint != null) settingsStore.rememberSharedMedia(fingerprint, id)
             return id
         } finally {
@@ -190,16 +197,19 @@ class RecipeRepository(private val context: Context) {
         sourcePostId: String,
         keepMedia: Boolean,
         autoDownloadVideo: Boolean,
+        pastedCaption: String,
         onProgress: (ExtractionProgress) -> Unit
     ): Long = coroutineScope {
         val settings = settingsStore.getSnapshot()
         require(settings.geminiApiKey.isNotBlank()) {
             "لم يتم ضبط مفتاح Gemini API. يرجى إضافته من تبويب الإعدادات."
         }
+        val hasCaption = pastedCaption.isNotBlank()
         val typedUrl = linkFetcher.extractFirstUrl(inputTextOrUrl)
-        if (typedUrl != null) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
+        if (typedUrl != null && !hasCaption) onProgress(ExtractionProgress("جاري قراءة معلومات الرابط…"))
         // Share links (instagram.com/share/…, vm.tiktok.com/…) only redirect to the post.
-        val url = typedUrl?.let { videoDownloader.followRedirects(it) }
+        // With a pasted caption the link is only the source, so it isn't fetched.
+        val url = if (hasCaption) null else typedUrl?.let { videoDownloader.followRedirects(it) }
         val linkCtx = if (url != null) linkFetcher.fetchContext(url) else null
 
         // Already saved from this link: open it instead of downloading and reading it again.
@@ -261,8 +271,9 @@ class RecipeRepository(private val context: Context) {
                     rawText = inputTextOrUrl,
                     linkContext = linkCtx,
                     mediaAttachments = attachments,
-                    sourcePostId = sourcePostId
-                )
+                    sourcePostId = sourcePostId,
+                    pastedCaption = pastedCaption
+                ).let { if (hasCaption) withCaptionSource(it, typedUrl) else it }
             } catch (e: SourceUnreadableException) {
                 // Nothing usable came from the link: offer the other ways in, right in the sheet.
                 if (linkCtx != null && providedUris.isEmpty()) throw LinkContentUnavailableException(linkCtx.platform, linkCtx.url, e.message)
@@ -469,6 +480,117 @@ class RecipeRepository(private val context: Context) {
      * Saves the completed recipe in place: same id, photo, media and history. Added ingredients
      * are marked estimated and added steps are remembered, so both show flagged until reviewed.
      */
+    /**
+     * Saves a recipe from a pasted caption or comment. Gemini reads it when a key is set (amounts
+     * copied exactly, groups kept); otherwise, or if that fails, the caption is read offline.
+     * The link, if any, is stored only as the recipe's source.
+     */
+    private suspend fun extractFromCaption(
+        caption: String,
+        inputTextOrUrl: String,
+        sourcePostId: String,
+        onProgress: (ExtractionProgress) -> Unit
+    ): Long {
+        val settings = settingsStore.getSnapshot()
+        val typedUrl = linkFetcher.extractFirstUrl(inputTextOrUrl)
+        val sourceUrl = typedUrl?.let { SocialLinks.normalize(it) }.orEmpty()
+        if (sourceUrl.isNotBlank() && sourcePostId.isBlank()) {
+            recipeDao.findBySourceUrl(sourceUrl)?.let { return it.id }
+        }
+        val local = CaptionParser.parse(caption)
+        val extracted = if (settings.geminiApiKey.isNotBlank()) {
+            onProgress(ExtractionProgress("جاري قراءة الكابشن واستخراج الوصفة…"))
+            try {
+                val result = geminiExtractor.extractSingleRecipe(
+                    apiKey = settings.geminiApiKey,
+                    model = settings.geminiModel,
+                    rawText = "",
+                    linkContext = null,
+                    sourcePostId = sourcePostId,
+                    pastedCaption = caption
+                )
+                rememberWorkingModel(settings.geminiModel)
+                withCaptionSource(result, typedUrl).let { keepCaptionSections(it, local) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!local.looksLikeRecipe) throw e
+                captionRecipe(local, typedUrl, sourcePostId)
+            }
+        } else {
+            require(local.looksLikeRecipe) {
+                "لم أجد مكونات واضحة في النص الملصوق. الصق الكابشن كاملاً بالمكونات والخطوات، أو أضف مفتاح Gemini من الإعدادات."
+            }
+            captionRecipe(local, typedUrl, sourcePostId)
+        }
+        onProgress(ExtractionProgress("جاري حفظ الوصفة…"))
+        return saveExtractedRecipe(extracted)
+    }
+
+    /** The pasted text, not the link, is what the recipe was read from. */
+    private fun withCaptionSource(result: ExtractedRecipeResult, typedUrl: String?): ExtractedRecipeResult {
+        val url = typedUrl?.let { SocialLinks.normalize(it) }.orEmpty()
+        return result.copy(
+            recipe = result.recipe.copy(
+                sourceUrl = url.ifBlank { result.recipe.sourceUrl },
+                sourcePlatform = if (url.isNotBlank()) linkFetcher.detectPlatform(url) else "نص ملصوق"
+            )
+        )
+    }
+
+    /**
+     * Gemini sometimes flattens the groups. When the caption had groups and the answer has none,
+     * each ingredient takes the group of the caption line it came from, matched by position.
+     */
+    private fun keepCaptionSections(result: ExtractedRecipeResult, local: CaptionParser.Parsed): ExtractedRecipeResult {
+        if (local.sections.isEmpty() || result.ingredients.any { it.section.isNotBlank() }) return result
+        if (result.ingredients.size != local.ingredients.size) return result
+        val ings = result.ingredients.mapIndexed { i, ing -> ing.copy(section = local.ingredients[i].section) }
+        return result.copy(ingredients = ings)
+    }
+
+    /** A recipe built from the caption alone, offline. */
+    private fun captionRecipe(local: CaptionParser.Parsed, typedUrl: String?, sourcePostId: String): ExtractedRecipeResult {
+        val url = typedUrl?.let { SocialLinks.normalize(it) }.orEmpty()
+        val ings = local.ingredients.mapIndexed { i, line ->
+            val sanitized = HalalSanitizer.sanitizeIngredient(line.name, "", local.title)
+            RecipeIngredientEntity(
+                recipeId = 0L,
+                nameAr = sanitized.nameAr,
+                normalizedKey = sanitized.normalizedKey,
+                quantity = line.quantity.takeIf { it > 0.0 } ?: 1.0,
+                unit = line.unit.ifBlank { "حبة" },
+                isEstimated = !line.hasAmount,
+                halalNote = sanitized.halalNote,
+                sortOrder = i,
+                section = line.section
+            )
+        }
+        val steps = local.steps.map { HalalSanitizer.sanitizeStepText(it, local.title).first }
+        val recipe = RecipeEntity(
+            titleAr = local.title.ifBlank { "وصفة من كابشن" },
+            summaryAr = "",
+            sourcePlatform = if (url.isNotBlank()) linkFetcher.detectPlatform(url) else "نص ملصوق",
+            sourceUrl = url,
+            sourcePostId = sourcePostId,
+            sourceLanguage = if (local.title.any { it in 'a'..'z' || it in 'A'..'Z' }) "الإنجليزية" else "العربية",
+            difficultyScore = 3,
+            difficultyLabelAr = "سهل",
+            prepTimeMinutes = 10,
+            cookTimeMinutes = 15,
+            totalTimeMinutes = 25,
+            servings = 2,
+            hasEstimatedQuantities = ings.any { it.isEstimated },
+            hasHalalSubstitutions = ings.any { it.halalNote.isNotBlank() },
+            halalSubstitutionSummaryAr = "",
+            stepsJson = org.json.JSONArray().apply { steps.forEach { put(it) } }.toString(),
+            substitutionsJson = "[]",
+            extractedVisualText = "",
+            dishNameEn = ""
+        )
+        return ExtractedRecipeResult(recipe, ings)
+    }
+
     suspend fun applyCompletion(recipeId: Long, completed: CompletedRecipe): Boolean {
         val rw = recipeDao.getRecipeById(recipeId) ?: return false
         val old = rw.recipe
@@ -484,6 +606,9 @@ class RecipeRepository(private val context: Context) {
         val newKeys = completed.ingredients.map { com.example.domain.IngredientConsolidator.mergeKey(it.nameAr) }.toSet()
         val keptOriginals = rw.ingredients.sortedBy { it.sortOrder }
             .filter { com.example.domain.IngredientConsolidator.mergeKey(it.nameAr) !in newKeys }
+        // A section the answer left out comes back from the original line.
+        val oldSections = rw.ingredients.filter { it.section.isNotBlank() }
+            .associate { com.example.domain.IngredientConsolidator.mergeKey(it.nameAr) to it.section }
         val ingredients = (completed.ingredients.mapIndexed { i, ing ->
             RecipeIngredientEntity(
                 recipeId = recipeId,
@@ -493,7 +618,8 @@ class RecipeRepository(private val context: Context) {
                 unit = ing.unit,
                 isEstimated = ing.isEstimated || ing.isAdded,
                 halalNote = ing.halalNote,
-                sortOrder = i
+                sortOrder = i,
+                section = ing.section.ifBlank { oldSections[com.example.domain.IngredientConsolidator.mergeKey(ing.nameAr)].orEmpty() }
             )
         } + keptOriginals.map { it.copy(id = 0) })
         val stepsJson = org.json.JSONArray().apply { completed.steps.forEach { put(it.first) } }.toString()
